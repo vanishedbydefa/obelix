@@ -1,0 +1,186 @@
+# Single, flexible Obelix stack: Postgres + storage (RustFS by default) +
+# obelixd. Toggle pieces on/off via .env instead of hand-editing this file -
+# copy .env.example to .env first and see the comments there.
+#
+# Run with:
+#   docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
+#
+# Nothing is published to the host by default - obelix-net is named so
+# other docker-compose projects on the same host (other client services,
+# ...) can attach to it too (`docker network connect obelix-net
+# <container>`, or declare it `external: true` in their own compose file)
+# and reach Obelix at "obelixd:8443" purely over the internal Docker
+# network. Need host access instead - trying things out with curl, the
+# SDK's smoke test, or a client on another host - layer
+# docker-compose.expose.yml on top; see its own comment and
+# PRODUCTION.md's "Connecting client services" section.
+#
+# postgres/rustfs are behind Compose profiles (see COMPOSE_PROFILES in
+# .env.example) since either can be swapped for an external instance -
+# obelixd deliberately has no `depends_on` on either (Compose can't
+# conditionally depend on a profile-gated service that might not exist); if
+# they're not up yet, obelixd exits and `restart: unless-stopped` retries
+# until they are.
+networks:
+  obelix-net:
+    name: obelix-net
+
+services:
+  # Self-hosted Postgres - part of the "local-db" profile (on by default).
+  # Remove "local-db" from COMPOSE_PROFILES and point OBELIX_POSTGRES_DSN at
+  # an external/managed instance instead if you'd rather not run this
+  # yourself. Plain (no TLS) since this traffic never leaves the Docker
+  # network - see PRODUCTION.md if you want to harden that for a real
+  # multi-tenant server.
+  postgres:
+    image: postgres:16-alpine
+    profiles: [local-db]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: obelix
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: obelix
+    networks: [obelix-net]
+    volumes:
+      - obelix-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U obelix"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Periodic pg_dump of the registry DB (scripts/backup-postgres.sh in a
+  # loop). Same profile as postgres - only makes sense together with it; an
+  # external Postgres instance's own backup story replaces this.
+  postgres-backup:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backup
+    profiles: [local-db]
+    restart: unless-stopped
+    networks: [obelix-net]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      OBELIX_POSTGRES_DSN: ${OBELIX_POSTGRES_DSN:?set OBELIX_POSTGRES_DSN in deploy/.env}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
+      BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      BACKUP_S3_ACCESS_KEY_ID: ${BACKUP_S3_ACCESS_KEY_ID:-}
+      BACKUP_S3_SECRET_ACCESS_KEY: ${BACKUP_S3_SECRET_ACCESS_KEY:-}
+      BACKUP_S3_PREFIX: ${BACKUP_S3_PREFIX:-postgres-backups}
+    volumes:
+      - obelix-postgres-backups:/backups
+
+  # Self-hosted S3-compatible storage - part of the "local-storage" profile
+  # (on by default), used by config.rustfs.yaml (the default
+  # OBELIX_CONFIG_FILE). Remove "local-storage" from COMPOSE_PROFILES and
+  # switch OBELIX_CONFIG_FILE to config.r2.yaml to use Cloudflare R2
+  # instead - same backend.S3Config code path either way.
+  rustfs:
+    image: rustfs/rustfs:latest
+    profiles: [local-storage]
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ROOT_USER:?set RUSTFS_ROOT_USER in deploy/.env}
+      RUSTFS_SECRET_KEY: ${RUSTFS_ROOT_PASSWORD:?set RUSTFS_ROOT_PASSWORD in deploy/.env}
+      # Bind-all here is scoped to this container's own network namespace,
+      # not the host - obelix-net containers need it reachable at
+      # "rustfs:9000". Nothing publishes this to the host by default (see
+      # docker-compose.expose.yml, opt-in).
+      RUSTFS_ADDRESS: "0.0.0.0:9000"
+      RUSTFS_VOLUMES: /data
+      # Empty by default = RustFS exports nothing, unchanged from before.
+      # Set to http://otel-collector:4318 (and add "observability" to
+      # COMPOSE_PROFILES) to bridge RustFS's metrics into Prometheus - see
+      # .env.example and the otel-collector service below. RustFS has no
+      # /metrics endpoint of its own; OTLP is the only way out.
+      RUSTFS_OBS_ENDPOINT: ${RUSTFS_OBS_ENDPOINT:-}
+      RUSTFS_OBS_TRACES_EXPORT_ENABLED: "false"
+      RUSTFS_OBS_LOGS_EXPORT_ENABLED: "false"
+    networks: [obelix-net]
+    volumes:
+      - obelix-rustfs:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Creates the "obelix" bucket on first run - RustFS speaks plain S3, so
+  # the same MinIO client works against it too, just pointed elsewhere.
+  rustfs-init:
+    image: minio/mc:latest
+    profiles: [local-storage]
+    networks: [obelix-net]
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    entrypoint: >
+      sh -c "
+        mc alias set local http://rustfs:9000 ${RUSTFS_ROOT_USER:?set RUSTFS_ROOT_USER in deploy/.env} ${RUSTFS_ROOT_PASSWORD:?set RUSTFS_ROOT_PASSWORD in deploy/.env} &&
+        mc mb -p local/obelix
+      "
+
+  # Bridges RustFS's OTLP metrics export to a Prometheus-scrapeable
+  # endpoint (RustFS has no /metrics endpoint of its own - see
+  # RUSTFS_OBS_ENDPOINT above and observability/otel-collector-config.yaml).
+  # Opt-in: only runs if "observability" is in COMPOSE_PROFILES, and does
+  # nothing useful unless RUSTFS_OBS_ENDPOINT is also set (see
+  # .env.example). Nothing published to the host, same as everything else
+  # here - an external Prometheus reaches its Prometheus exporter at
+  # "otel-collector:8889" by attaching to obelix-net, same pattern as
+  # obelixd:9090 (see the separate monitoring repo's README).
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    profiles: [observability]
+    restart: unless-stopped
+    networks: [obelix-net]
+    volumes:
+      - ./observability/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+
+  obelixd:
+    image: "${OBELIX_IMAGE:-obelix:latest}"
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    networks: [obelix-net]
+    environment:
+      OBELIX_CONFIG: /etc/obelix/config.yaml
+      OBELIX_POSTGRES_DSN: ${OBELIX_POSTGRES_DSN:?set OBELIX_POSTGRES_DSN in deploy/.env}
+      # Read by config.rustfs.yaml (the default OBELIX_CONFIG_FILE).
+      RUSTFS_ACCESS_KEY_ID: ${RUSTFS_ROOT_USER:?set RUSTFS_ROOT_USER in deploy/.env}
+      RUSTFS_SECRET_ACCESS_KEY: ${RUSTFS_ROOT_PASSWORD:?set RUSTFS_ROOT_PASSWORD in deploy/.env}
+      # Only read if config.rustfs.yaml's presign_endpoint_env is
+      # uncommented - affects only the base URL of presigned URLs handed to
+      # callers, never obelixd's own connection to RustFS (always
+      # "http://rustfs:9000"). See the "rustfs" service's ports comment above
+      # and PRODUCTION.md's "Connecting client services" section.
+      OBELIX_RUSTFS_ENDPOINT: ${OBELIX_RUSTFS_ENDPOINT:-}
+      # Read by config.r2.yaml instead, if OBELIX_CONFIG_FILE is switched to it.
+      OBELIX_R2_ACCESS_KEY_ID: ${OBELIX_R2_ACCESS_KEY_ID:-}
+      OBELIX_R2_SECRET_ACCESS_KEY: ${OBELIX_R2_SECRET_ACCESS_KEY:-}
+    volumes:
+      - ./${OBELIX_CONFIG_FILE:-config.rustfs.yaml}:/etc/obelix/config.yaml:ro
+      - ${OBELIX_CERTS_DIR:-../certs}:/etc/obelix/certs:ro
+    ports:
+      # Health/metrics only - NOT authenticated. Defaults to localhost-only;
+      # widen only over a trusted private network if your monitoring runs
+      # on another host. The mTLS API itself (8443) is NOT published here -
+      # same-host clients reach "https://obelixd:8443" over obelix-net; for
+      # anything else, layer docker-compose.expose.yml (see its own comment
+      # and PRODUCTION.md's "Connecting client services" section).
+      - "127.0.0.1:9090:9090"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  obelix-postgres:
+  obelix-postgres-backups:
+  obelix-rustfs:

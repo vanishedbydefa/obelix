@@ -1,0 +1,47 @@
+# Alternative to config.rustfs.yaml: Cloudflare R2 instead of self-hosted
+# RustFS. Use this by setting OBELIX_CONFIG_FILE=config.r2.yaml in
+# deploy/.env, filling in the two <PLACEHOLDER> values below and
+# OBELIX_R2_ACCESS_KEY_ID/OBELIX_R2_SECRET_ACCESS_KEY there, and removing
+# "local-storage" from COMPOSE_PROFILES (nothing here needs RustFS running).
+#
+# postgres.dsn below is intentionally a dummy value - the real DSN (which
+# embeds a password) comes from the OBELIX_POSTGRES_DSN env var instead.
+addr: ":8443"
+metrics_addr: ":9090"
+
+tls:
+  cert_file: /etc/obelix/certs/server.crt
+  key_file: /etc/obelix/certs/server.key
+  client_ca_file: /etc/obelix/certs/ca.crt
+
+postgres:
+  dsn: "overridden-by-OBELIX_POSTGRES_DSN-env-var"
+
+backends:
+  r2:
+    kind: s3
+    s3:
+      endpoint: "https://<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com"
+      region: "auto"
+      bucket: "<R2_BUCKET_NAME>"
+      use_path_style: true
+      access_key_id_env: OBELIX_R2_ACCESS_KEY_ID
+      secret_access_key_env: OBELIX_R2_SECRET_ACCESS_KEY
+
+placement:
+  default: r2
+
+gc:
+  interval: 5m
+  grace_period: 24h
+  stuck_verification_threshold: 15m
+  batch_size: 200
+
+rate_limit:
+  requests_per_second: 100
+  burst: 200
+
+upload:
+  presign_ttl: 15m
+  download_ttl: 15m
+  max_direct_put_size_bytes: 5368709120 # ~5 GiB single-PUT limit, see README.md

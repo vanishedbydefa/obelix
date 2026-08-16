@@ -1,0 +1,17 @@
+/bin/
+*.log
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+*.crt
+*.srl
+*.csr
+scripts/certs/
+pki-ca/
+pki-out/
+/dist/
+coverage.out
+TODO.md

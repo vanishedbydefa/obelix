@@ -1,0 +1,225 @@
+package api
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/vanishedbydefa/obelix/internal/auth"
+	"github.com/vanishedbydefa/obelix/internal/backend"
+	"github.com/vanishedbydefa/obelix/internal/metrics"
+	"github.com/vanishedbydefa/obelix/internal/registry"
+)
+
+type putObjectResponse struct {
+	Hash  string `json:"hash"`
+	Size  int64  `json:"size"`
+	Dedup bool   `json:"dedup"`
+}
+
+// handlePutObject is the streaming upload path (design.md §6.1): the
+// handler itself computes the hash as bytes pass through, which is what
+// makes this path trustworthy by construction - unlike the presigned direct
+// upload path, no async verification is needed here.
+func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	namespace, _ := auth.NamespaceFromContext(ctx)
+	objectID := r.PathValue("object_id")
+	if objectID == "" {
+		writeError(w, http.StatusBadRequest, "object_id is required")
+		return
+	}
+	if r.ContentLength < 0 {
+		writeError(w, http.StatusLengthRequired, "Content-Length header is required")
+		return
+	}
+	if err := s.checkObjectSize(namespace, r.ContentLength); err != nil {
+		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	}
+
+	if err := s.checkQuota(ctx, namespace, r.ContentLength); err != nil {
+		writeError(w, http.StatusInsufficientStorage, err.Error())
+		return
+	}
+
+	tmp, err := os.CreateTemp("", "obelix-upload-*")
+	if err != nil {
+		s.logger.Error("create temp file failed", "error", err, "request_id", requestIDFromContext(ctx))
+		writeError(w, http.StatusInternalServerError, msgInternalError)
+		return
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	defer tmp.Close()
+
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, hasher), r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed reading request body")
+		return
+	}
+	if n != r.ContentLength {
+		writeError(w, http.StatusBadRequest, "uploaded bytes did not match Content-Length")
+		return
+	}
+	hash := hex.EncodeToString(hasher.Sum(nil))
+
+	backendName := backend.Choose(n, s.placement)
+	be, err := s.backends.Get(backendName)
+	if err != nil {
+		s.logger.Error("placement chose unknown backend", "backend", backendName, "error", err, "request_id", requestIDFromContext(ctx))
+		writeError(w, http.StatusInternalServerError, msgInternalError)
+		return
+	}
+
+	exists, err := be.Exists(ctx, hash)
+	if err != nil {
+		s.logger.Error("backend exists check failed", "error", err, "request_id", requestIDFromContext(ctx))
+		writeError(w, http.StatusInternalServerError, msgInternalError)
+		return
+	}
+	if !exists {
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			s.logger.Error("seek temp file failed", "error", err, "request_id", requestIDFromContext(ctx))
+			writeError(w, http.StatusInternalServerError, msgInternalError)
+			return
+		}
+		if err := be.Put(ctx, hash, tmp, n, r.Header.Get("Content-Type")); err != nil {
+			s.logger.Error("backend put failed", "error", err, "request_id", requestIDFromContext(ctx))
+			writeError(w, http.StatusInternalServerError, msgInternalError)
+			return
+		}
+	}
+
+	dedup, err := s.reg.PutObject(ctx, namespace, objectID, hash, n, backendName, hash)
+	if err != nil {
+		if !exists && !dedup {
+			// Backend write succeeded but the registry never learned about
+			// it. Safe to delete: !exists and !dedup together mean no other
+			// request has committed a row for this hash either - otherwise
+			// it would leak as an orphan GC can never discover (GC only
+			// considers rows that exist in the registry).
+			if delErr := be.Delete(ctx, hash); delErr != nil {
+				s.logger.Error("cleanup after registry put failure failed", "error", delErr, "request_id", requestIDFromContext(ctx))
+			}
+		}
+		s.logger.Error("registry put object failed", "error", err, "request_id", requestIDFromContext(ctx))
+		writeError(w, http.StatusInternalServerError, msgInternalError)
+		return
+	}
+
+	metrics.UploadBytesTotal.Add(float64(n))
+	writeJSON(w, http.StatusOK, putObjectResponse{Hash: hash, Size: n, Dedup: dedup})
+}
+
+// handleGetObject resolves (namespace, object_id) to a blob and redirects
+// the client straight to the backend (S3/R2 - the handler stays in the
+// control path but never the data path); for a backend that can't mint a
+// presigned URL for some reason, it falls back to streaming the bytes
+// through the handler itself instead.
+func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	namespace, _ := auth.NamespaceFromContext(ctx)
+	objectID := r.PathValue("object_id")
+
+	blob, err := s.reg.ResolveRef(ctx, namespace, objectID)
+	if errors.Is(err, registry.ErrNotFound) {
+		writeError(w, http.StatusNotFound, msgObjectNotFound)
+		return
+	}
+	if err != nil {
+		s.logger.Error("resolve ref failed", "error", err, "request_id", requestIDFromContext(ctx))
+		writeError(w, http.StatusInternalServerError, msgInternalError)
+		return
+	}
+	if blob.Status != "verified" {
+		// Not yet (or never) proven trustworthy - as far as any caller can
+		// tell, it doesn't exist.
+		writeError(w, http.StatusNotFound, msgObjectNotFound)
+		return
+	}
+
+	be, err := s.backends.Get(blob.Backend)
+	if err != nil {
+		s.logger.Error("unknown backend for blob", "backend", blob.Backend, "error", err, "request_id", requestIDFromContext(ctx))
+		writeError(w, http.StatusInternalServerError, msgInternalError)
+		return
+	}
+
+	url, ok, err := be.PresignGet(ctx, blob.Location, s.upload.DownloadTTL.AsDuration())
+	if err != nil {
+		s.logger.Error("presign get failed", "error", err, "request_id", requestIDFromContext(ctx))
+		writeError(w, http.StatusInternalServerError, msgInternalError)
+		return
+	}
+	if ok {
+		http.Redirect(w, r, url, http.StatusFound)
+		return
+	}
+
+	// Backend has no presigned URL configured (or can't do one at all, e.g.
+	// S3 credential issues aside): stream the bytes straight through the
+	// handler instead of redirecting anywhere.
+	s.streamBackendObject(w, r, be, blob.Location)
+}
+
+// streamBackendObject streams an object directly from a backend to w - used
+// by handleGetObject's fallback for a backend with no presigned URL
+// configured for this request.
+func (s *Server) streamBackendObject(w http.ResponseWriter, r *http.Request, be backend.Backend, location string) {
+	ctx := r.Context()
+	rc, err := be.Get(ctx, location)
+	if errors.Is(err, backend.ErrNotFound) {
+		writeError(w, http.StatusNotFound, msgObjectNotFound)
+		return
+	}
+	if err != nil {
+		s.logger.Error("backend get failed", "error", err, "request_id", requestIDFromContext(ctx))
+		writeError(w, http.StatusInternalServerError, msgInternalError)
+		return
+	}
+	defer rc.Close()
+
+	if rs, ok := rc.(io.ReadSeeker); ok {
+		// Gets Range-request support and content-type sniffing for free -
+		// useful for video scrubbing/seeking. No name/extension to key off,
+		// so content-type comes from sniffing the first 512 bytes.
+		http.ServeContent(w, r, "", time.Time{}, rs)
+		return
+	}
+	size, err := be.Stat(ctx, location)
+	if err != nil {
+		s.logger.Error("backend stat failed", "error", err, "request_id", requestIDFromContext(ctx))
+		writeError(w, http.StatusInternalServerError, msgInternalError)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	w.WriteHeader(http.StatusOK)
+	io.Copy(w, rc)
+}
+
+// handleDeleteObject removes the caller's ref. The blob's bytes are left
+// alone - GC reclaims them once nothing references them anymore.
+func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	namespace, _ := auth.NamespaceFromContext(ctx)
+	objectID := r.PathValue("object_id")
+
+	err := s.reg.DeleteRef(ctx, namespace, objectID)
+	if errors.Is(err, registry.ErrNotFound) {
+		writeError(w, http.StatusNotFound, msgObjectNotFound)
+		return
+	}
+	if err != nil {
+		s.logger.Error("delete ref failed", "error", err, "request_id", requestIDFromContext(ctx))
+		writeError(w, http.StatusInternalServerError, msgInternalError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

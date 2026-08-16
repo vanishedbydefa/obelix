@@ -1,0 +1,67 @@
+# Default storage backend for docker-compose.yml: self-hosted RustFS, an
+# S3-compatible object store running as the "rustfs" service (see the
+# "local-storage" profile there). Same code path as R2 (backend.S3Config) -
+# switching to real R2 later is a config change (see config.r2.yaml), not a
+# code change.
+addr: ":8443"
+metrics_addr: ":9090"
+
+tls:
+  cert_file: /etc/obelix/certs/server.crt
+  key_file: /etc/obelix/certs/server.key
+  client_ca_file: /etc/obelix/certs/ca.crt
+
+postgres:
+  dsn: "overridden-by-OBELIX_POSTGRES_DSN-env-var"
+
+backends:
+  rustfs:
+    kind: s3
+    s3:
+      # Internal Docker hostname - this is what obelixd itself always uses
+      # to talk to RustFS (Put/Get/Stat/...), so it must stay reachable from
+      # wherever obelixd runs. Never overridden from the environment.
+      endpoint: "http://rustfs:9000"
+      # Presigned URLs handed out to CALLERS are a separate concern from the
+      # line above - only resolvable by containers on obelix-net by default,
+      # same as "endpoint". Leave this unset if every consumer of these URLs
+      # runs server-side inside Docker (uploads, ffmpeg/ffprobe, etc.) - only
+      # uncomment it if a BROWSER needs to fetch/play a URL directly, and
+      # even then, only if nothing server-side also depends on the same
+      # backend for its own reachability (see PRODUCTION.md's "Connecting
+      # client services" section - the two needs actively conflict, since a
+      # browser and a container resolve hostnames differently. A safer fix
+      # for a browser-facing case is usually to have the server fetch the
+      # bytes itself and proxy them, not to redirect the browser to a raw
+      # URL).
+      # presign_endpoint_env: OBELIX_RUSTFS_ENDPOINT
+      region: "us-east-1"
+      bucket: "obelix"
+      use_path_style: true
+      access_key_id_env: RUSTFS_ACCESS_KEY_ID
+      secret_access_key_env: RUSTFS_SECRET_ACCESS_KEY
+
+placement:
+  default: rustfs
+
+gc:
+  # Also drives how often the async presigned-upload verifier ticks (same
+  # runner interval, see cmd/obelixd/main.go) - 1m meant a freshly staged
+  # upload could sit idle for up to a minute before verification even
+  # started, on top of however long re-hashing the file itself takes -
+  # easily blowing past a client's poll timeout for anything but tiny
+  # files. 5s costs a bit more idle-tick DB/backend load in exchange for
+  # verification actually starting promptly.
+  interval: 5s
+  grace_period: 24h
+  stuck_verification_threshold: 15m
+  batch_size: 100
+
+rate_limit:
+  requests_per_second: 50
+  burst: 100
+
+upload:
+  presign_ttl: 15m
+  download_ttl: 15m
+  max_direct_put_size_bytes: 5368709120

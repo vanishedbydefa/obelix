@@ -1,0 +1,22 @@
+# Optional overlay: publishes obelixd's mTLS API and RustFS's own S3 API to
+# the host. Layer it on top of the base compose file:
+#
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.expose.yml --env-file deploy/.env up -d
+#
+# Needed for: trying things out with curl from your own shell (README's
+# Quick start), running sdk/typescript's smoke test from the host, or any
+# client that talks to obelixd/RustFS directly but isn't itself a container
+# on obelix-net (a different host, or a process outside Docker).
+#
+# Not needed - and not recommended for a real deployment - if every client
+# is a container on obelix-net on this host: those reach obelixd at
+# "https://obelixd:8443" and (if ever needed) RustFS at "http://rustfs:9000"
+# purely over the internal Docker network, no host port involved. See
+# PRODUCTION.md's "Connecting client services" section.
+services:
+  obelixd:
+    ports:
+      - "${OBELIX_BIND_ADDR:-127.0.0.1}:${OBELIX_PORT:-8443}:8443"
+  rustfs:
+    ports:
+      - "${OBELIX_RUSTFS_BIND_ADDR:-127.0.0.1}:9000:9000"

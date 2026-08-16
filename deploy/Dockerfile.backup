@@ -1,0 +1,32 @@
+# Sidecar image for the postgres-backup service in docker-compose.yml:
+# postgres16 client tools (pg_dump/psql) for scripts/backup-postgres.sh and
+# scripts/restore-postgres.sh, plus the MinIO client (mc) for the optional
+# off-box upload step.
+FROM alpine:3.20
+
+# Pinned to a specific release and checksum-verified rather than fetching
+# the always-latest /mc URL, so a compromised/MITM'd download can't silently
+# install an arbitrary binary that later runs with access to the Postgres
+# DSN and (optionally) S3 backup credentials.
+ARG MC_RELEASE=RELEASE.2025-08-13T08-35-41Z
+ARG MC_SHA256=01f866e9c5f9b87c2b09116fa5d7c06695b106242d829a8bb32990c00312e891
+
+RUN apk add --no-cache postgresql16-client bash coreutils curl && \
+    curl -fsSL "https://dl.min.io/client/mc/release/linux-amd64/mc.${MC_RELEASE}" -o /usr/local/bin/mc && \
+    echo "${MC_SHA256}  /usr/local/bin/mc" | sha256sum -c - && \
+    chmod +x /usr/local/bin/mc && \
+    apk del curl && \
+    addgroup -S obelix && adduser -S -G obelix obelix
+
+COPY scripts/backup-postgres.sh scripts/restore-postgres.sh scripts/backup-loop.sh /usr/local/bin/
+RUN chmod +x /usr/local/bin/backup-postgres.sh /usr/local/bin/restore-postgres.sh /usr/local/bin/backup-loop.sh
+
+# BACKUP_DIR's default (scripts/backup-postgres.sh) is /backups, the same
+# path docker-compose.yml mounts its named volume at - pre-creating and
+# chowning it here means Docker initializes that volume with the same
+# ownership on first run, so the non-root user below can actually write to
+# it without every deployment needing its own manual chown step.
+RUN mkdir -p /backups && chown obelix:obelix /backups
+
+USER obelix
+ENTRYPOINT ["/usr/local/bin/backup-loop.sh"]
