@@ -181,6 +181,28 @@ services:
         max-file: "5"
 
 volumes:
+  # Bind-mounted onto /mnt/sda1 instead of Docker's default data-root (still
+  # plain named volumes as far as `docker volume ls`/`inspect` is concerned —
+  # only where the bytes physically live changes). Scoped to Obelix alone;
+  # everything else on this host still uses Docker's normal storage location.
+  # /mnt/sda1/obelix/{postgres,postgres-backups,rustfs} must exist before
+  # `docker compose up` (see deploy/PRODUCTION.md's "Storage on a separate
+  # disk" section).
   obelix-postgres:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /mnt/sda1/obelix/postgres
   obelix-postgres-backups:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /mnt/sda1/obelix/postgres-backups
   obelix-rustfs:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /mnt/sda1/obelix/rustfs

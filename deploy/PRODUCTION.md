@@ -95,6 +95,38 @@ In `deploy/.env`: remove `local-storage` from `COMPOSE_PROFILES`, set
 `deploy/config.r2.yaml`, replacing the two `<PLACEHOLDER>` values. Same code
 path as RustFS either way - only the endpoint/credentials differ.
 
+## Storage on a separate disk
+
+`postgres`, `postgres-backup`, and `rustfs` all persist through named
+volumes (`obelix-postgres`, `obelix-postgres-backups`, `obelix-rustfs`),
+which by default live under Docker's own data-root (`/var/lib/docker/...`) -
+usually the boot disk, easy to outgrow on something like a Raspberry Pi
+booting off an SD card. To put just Obelix's data on a separate disk
+(`/mnt/sda1` here) without moving Docker's data-root for every project on
+the host, give each volume a bind `driver_opts` in `deploy/docker-compose.yml`:
+
+```yaml
+volumes:
+  obelix-postgres:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /mnt/sda1/obelix/postgres
+  # obelix-postgres-backups, obelix-rustfs: same shape, different device path
+```
+
+The target directories have to exist before `docker compose up` (the `local`
+driver's bind mode won't create them): `mkdir -p /mnt/sda1/obelix/{postgres,postgres-backups,rustfs}`.
+This is still a plain named volume as far as `docker volume ls`/`inspect`
+are concerned - only where the bytes physically live changes.
+
+If Obelix was already running with data in the default location, stop the
+stack first (`docker compose ... down`), migrate what's there
+(`docker run --rm -v obelix-postgres:/from -v /mnt/sda1/obelix/postgres:/to alpine sh -c "cp -a /from/. /to/"`,
+same pattern for the other two volumes), then bring it back up against the
+new `driver_opts`.
+
 ## Connecting client services
 
 Every client service should talk to
