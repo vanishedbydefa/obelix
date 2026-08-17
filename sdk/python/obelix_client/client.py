@@ -56,6 +56,7 @@ class ObelixClient:
         key_file: str,
         ca_file: str,
         request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
+        backend_timeout: float | None = None,
     ):
         self._base_url = base_url.rstrip("/")
         self._request_timeout = request_timeout
@@ -73,7 +74,18 @@ class ObelixClient:
         # No client cert — downloads/presigned uploads talk to the backend
         # (R2/RustFS) directly on the second hop, deliberately without mTLS,
         # mirroring obelixd's own redirect-based design.
-        self._backend_client = httpx.AsyncClient(timeout=request_timeout)
+        #
+        # Deliberately NOT bound by request_timeout: that budget is sized for
+        # the small mTLS metadata calls above (presign/finalize/status), but
+        # this client also carries the actual object bytes (get_object_bytes/
+        # get_object_stream/upload_via_presign's PUT) — a large video can take
+        # far longer than a metadata call without anything being wrong.
+        # Mirrors sdk/typescript/src/client.ts, where the equivalent raw
+        # fetch() calls for this same hop carry no timeout at all unless the
+        # caller supplies its own AbortSignal. backend_timeout defaults to
+        # None (no timeout, matching that), but callers that want one back —
+        # e.g. to fail fast on a truly hung connection — can still set it.
+        self._backend_client = httpx.AsyncClient(timeout=backend_timeout)
 
     async def aclose(self) -> None:
         await self._client.aclose()
