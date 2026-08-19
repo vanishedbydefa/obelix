@@ -294,7 +294,23 @@ class ObelixClient:
         loop = asyncio.get_event_loop()
         deadline = loop.time() + poll_timeout
         while True:
-            status = await self.get_upload_status(presigned.upload_id)
+            try:
+                status = await self.get_upload_status(presigned.upload_id)
+            except ObelixError as exc:
+                # A single status check timing out (504, from _request's own
+                # httpx.TimeoutException handling) shouldn't abort an
+                # otherwise-healthy upload — the server can be genuinely
+                # busy re-hashing a large object on modest hardware. Treat
+                # it like "not verified yet" and keep polling until
+                # poll_timeout's own deadline. Any other ObelixError (e.g.
+                # 404 — the upload record itself is gone) is a real
+                # problem, not a transient one, so it still propagates.
+                if exc.status_code != 504:
+                    raise
+                if loop.time() >= deadline:
+                    raise ObelixVerificationTimeoutError(presigned.upload_id) from exc
+                await asyncio.sleep(poll_interval)
+                continue
             if status.status == "verified":
                 return {"hash": hash_hex}
             if status.status == "failed":
