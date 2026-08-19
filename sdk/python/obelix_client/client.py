@@ -289,10 +289,26 @@ class ObelixClient:
             raise ObelixError(f"presigned PUT failed with status {put_res.status_code}", put_res.status_code)
         hash_hex = hasher.hexdigest()
 
-        await self.finalize_upload(presigned.upload_id, hash_hex)
-
         loop = asyncio.get_event_loop()
         deadline = loop.time() + poll_timeout
+
+        while True:
+            try:
+                await self.finalize_upload(presigned.upload_id, hash_hex)
+                break
+            except ObelixError as exc:
+                # Same rationale as the status-poll retry below: a busy
+                # server can be slow to even ACK the finalize call (it's
+                # the trigger for async verification, not a blocking wait
+                # on it, but the mTLS round-trip itself can still stall
+                # under load right after a multi-GB PUT). Retry on 504
+                # instead of aborting an otherwise-healthy upload.
+                if exc.status_code != 504:
+                    raise
+                if loop.time() >= deadline:
+                    raise ObelixVerificationTimeoutError(presigned.upload_id) from exc
+                await asyncio.sleep(poll_interval)
+
         while True:
             try:
                 status = await self.get_upload_status(presigned.upload_id)
