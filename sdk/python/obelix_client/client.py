@@ -60,6 +60,7 @@ class ObelixClient:
     ):
         self._base_url = base_url.rstrip("/")
         self._request_timeout = request_timeout
+        self._backend_timeout = backend_timeout
 
         # obelixd requires TLS 1.3 minimum (internal/auth.LoadServerTLSConfig).
         ssl_ctx = ssl.create_default_context(cafile=ca_file)
@@ -109,7 +110,14 @@ class ObelixClient:
         and only ever tells you the truth about what it stored — no separate
         verification step needed, unlike upload_via_presign. Prefer this
         unless the upload is too large or too frequent to route through
-        obelixd itself."""
+        obelixd itself.
+
+        Unlike the other _request callers, this PUT carries the actual
+        object bytes over the mTLS client — request_timeout (sized for
+        small metadata round-trips) would cut off a large body well before
+        it finishes. Uses backend_timeout's budget instead, same as the
+        presigned-upload path's big PUT to the backend, just over a
+        different transport hop."""
         headers = {"content-type": content_type} if content_type else {}
         content, size = await self._prepare_body(data)
         if size is not None:
@@ -117,6 +125,7 @@ class ObelixClient:
 
         res = await self._request(
             "PUT", f"/v1/objects/{_encode_object_id(object_id)}", headers=headers, content=content,
+            timeout=self._backend_timeout,
         )
         body = self._json(res)
         return PutObjectResult(hash=body["hash"], size=body["size"], dedup=body["dedup"])
@@ -372,11 +381,20 @@ class ObelixClient:
         content: Any = None,
         json: dict[str, Any] | None = None,
         follow_redirects: bool = True,
+        timeout: float | None = None,
     ) -> httpx.Response:
+        # timeout overrides request_timeout for this one call — needed for
+        # put_object, which (unlike the other _request callers) carries the
+        # actual object bytes over the same mTLS client and can't be bound
+        # by the short budget sized for metadata round-trips. None means
+        # "use the client's own default", not "no timeout" — omit the kwarg
+        # entirely rather than passing None through to httpx, whose own
+        # default for an unset override is a distinct sentinel.
+        kwargs: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
         try:
             return await self._client.request(
                 method, path, headers=headers, content=content, json=json,
-                follow_redirects=follow_redirects,
+                follow_redirects=follow_redirects, **kwargs,
             )
         except httpx.TimeoutException as exc:
             raise ObelixError("obelix request timed out", 504) from exc
