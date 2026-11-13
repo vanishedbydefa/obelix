@@ -166,6 +166,14 @@ services:
     volumes:
       - ./${OBELIX_CONFIG_FILE:-config.rustfs.yaml}:/etc/obelix/config.yaml:ro
       - ${OBELIX_CERTS_DIR:-../certs}:/etc/obelix/certs:ro
+      # Spool space for streaming uploads (upload.temp_dir in the config
+      # file): every PUT /v1/objects/{id} is written here in full while
+      # it's hashed, then pushed to the backend - so this needs as much
+      # free space as the largest upload. Without it the spool would land
+      # in this container's overlay layer on Docker's data-root, i.e. the
+      # boot disk, which is exactly what the separate-disk layout below is
+      # meant to keep large transfers away from.
+      - obelix-tmp:/var/lib/obelix/tmp
     ports:
       # Health/metrics only - NOT authenticated. Defaults to localhost-only;
       # widen only over a trusted private network if your monitoring runs
@@ -206,3 +214,14 @@ volumes:
       type: none
       o: bind
       device: /mnt/sda1/obelix/rustfs
+  # obelixd runs as distroless's unprivileged "nonroot" user (uid 65532),
+  # so this directory must be writable by that uid: `mkdir -p
+  # /mnt/sda1/obelix/tmp && chown 65532:65532 /mnt/sda1/obelix/tmp` -
+  # obelixd refuses to start otherwise (it probes the dir at startup
+  # rather than failing the first multi-GB upload).
+  obelix-tmp:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /mnt/sda1/obelix/tmp

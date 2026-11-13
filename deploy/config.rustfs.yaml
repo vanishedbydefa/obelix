@@ -40,6 +40,17 @@ backends:
       use_path_style: true
       access_key_id_env: RUSTFS_ACCESS_KEY_ID
       secret_access_key_env: RUSTFS_SECRET_ACCESS_KEY
+      # Multipart tuning for the streaming-PUT path (anything over
+      # upload.max_direct_put_size_bytes, which the presigned path can't
+      # carry): obelixd pushes the spooled file to RustFS in parts of
+      # part_size_bytes, upload_concurrency at a time. The code defaults
+      # (128MiB x 5 in flight) assume a real object store on real hardware;
+      # a RustFS sharing a Raspberry Pi with obelixd has to buffer every
+      # in-flight part, so keep it to 64MiB x 2 here. Raise both on a
+      # bigger host, keep part_size_bytes >= 5MiB (S3's minimum) and
+      # <= size / 10000 for the largest object you expect.
+      part_size_bytes: 67108864
+      upload_concurrency: 2
 
 placement:
   default: rustfs
@@ -65,3 +76,9 @@ upload:
   presign_ttl: 15m
   download_ttl: 15m
   max_direct_put_size_bytes: 5368709120
+  # Where streaming PUTs are spooled while being hashed - the obelix-tmp
+  # volume in docker-compose.yml, on the same disk as RustFS's data. Needs
+  # as much free space as the largest upload; obelixd refuses an upload
+  # up front (507) when it can't fit, and refuses to start if the
+  # directory is missing or not writable.
+  temp_dir: /var/lib/obelix/tmp

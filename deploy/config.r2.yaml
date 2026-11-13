@@ -45,3 +45,6 @@ upload:
   presign_ttl: 15m
   download_ttl: 15m
   max_direct_put_size_bytes: 5368709120 # ~5 GiB single-PUT limit, see README.md
+  # Spool dir for streaming PUTs (uploads above the cap) - the obelix-tmp
+  # volume in docker-compose.yml. See config.rustfs.yaml's comment.
+  temp_dir: /var/lib/obelix/tmp

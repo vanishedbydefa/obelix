@@ -117,9 +117,28 @@ volumes:
 ```
 
 The target directories have to exist before `docker compose up` (the `local`
-driver's bind mode won't create them): `mkdir -p /mnt/sda1/obelix/{postgres,postgres-backups,rustfs}`.
+driver's bind mode won't create them): `mkdir -p /mnt/sda1/obelix/{postgres,postgres-backups,rustfs,tmp}`.
 This is still a plain named volume as far as `docker volume ls`/`inspect`
 are concerned - only where the bytes physically live changes.
+
+The fourth directory, `tmp`, backs the `obelix-tmp` volume: obelixd's spool
+space for streaming uploads (`upload.temp_dir` in the config file). Every
+`PUT /v1/objects/{id}` - which is what the SDK falls back to for anything
+over `upload.max_direct_put_size_bytes` (~5 GiB) - is written there in full
+while it's hashed, then pushed to the backend, so it needs as much free
+space as the largest upload you expect. Without the volume that spool
+would land in the container's own overlay layer on Docker's data-root,
+i.e. the very boot disk this section is about keeping big transfers off.
+obelixd runs as distroless's unprivileged `nonroot` user, so the
+directory has to be writable by uid 65532
+(`chown 65532:65532 /mnt/sda1/obelix/tmp`); obelixd probes it at startup
+and refuses to run otherwise, rather than failing the first large upload
+minutes in. It also refuses an individual upload up front with 507 when
+the declared size won't fit in the free space there.
+
+On a small host, also look at `part_size_bytes`/`upload_concurrency` in
+`config.rustfs.yaml` - they bound how much a RustFS sharing the box has to
+buffer while obelixd pushes a spooled upload to it in multipart chunks.
 
 If Obelix was already running with data in the default location, stop the
 stack first (`docker compose ... down`), migrate what's there
