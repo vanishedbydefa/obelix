@@ -46,6 +46,10 @@ type S3Config struct {
 	// size is 5MiB) instead of needing a multi-hundred-MiB upload to
 	// exercise it.
 	PartSize int64
+	// Concurrency overrides how many multipart parts Put keeps in flight at
+	// once; zero means the AWS SDK's default (5). Lower it for a backend on
+	// a memory-constrained host that has to buffer each in-flight part.
+	Concurrency int
 }
 
 type S3Backend struct {
@@ -97,6 +101,9 @@ func NewS3Backend(ctx context.Context, cfg S3Config) (*S3Backend, error) {
 	}
 	uploader := manager.NewUploader(client, func(u *manager.Uploader) {
 		u.PartSize = partSize
+		if cfg.Concurrency > 0 {
+			u.Concurrency = cfg.Concurrency
+		}
 	})
 
 	return &S3Backend{

@@ -38,7 +38,20 @@ type S3BackendConfig struct {
 	// environment variables that hold them.
 	AccessKeyIDEnv     string `yaml:"access_key_id_env"`
 	SecretAccessKeyEnv string `yaml:"secret_access_key_env"`
+	// PartSizeBytes is the multipart chunk size obelixd uses when it pushes
+	// a streaming PUT's bytes to this backend itself (0 = the backend
+	// package's 128MiB default; S3 requires at least 5MiB).
+	// UploadConcurrency caps how many of those parts are in flight at once
+	// (0 = the AWS SDK's default of 5). Both exist for modest hosts - a
+	// Raspberry Pi running RustFS on the same box has to buffer every
+	// in-flight part on the receiving side, and 5 x 128MiB is a lot to ask
+	// of it; smaller parts also fail and retry at a finer grain.
+	PartSizeBytes     int64 `yaml:"part_size_bytes,omitempty"`
+	UploadConcurrency int   `yaml:"upload_concurrency,omitempty"`
 }
+
+// MinMultipartPartSize is S3's lower bound for a non-final multipart part.
+const MinMultipartPartSize = 5 * 1024 * 1024
 
 type BackendConfig struct {
 	Kind BackendKind     `yaml:"kind"`
@@ -90,6 +103,16 @@ type UploadConfig struct {
 	PresignTTL       Duration `yaml:"presign_ttl"`
 	DownloadTTL      Duration `yaml:"download_ttl"`
 	MaxDirectPutSize int64    `yaml:"max_direct_put_size_bytes"` // presign upload cap; see design.md §9
+	// TempDir is where the streaming PUT handler spools an upload's bytes
+	// while hashing them, before pushing them to the backend - it needs as
+	// much free space as the largest upload. Empty means the OS default
+	// ($TMPDIR, else /tmp), which inside a container is the writable
+	// overlay layer on Docker's data-root: on a small host that's the boot
+	// disk, so a multi-GB upload would hit the SD card before it ever
+	// reaches the real storage disk. Point it at a volume on the same disk
+	// the backend lives on instead (deploy/docker-compose.yml's obelix-tmp
+	// volume). Must already exist and be writable by obelixd at startup.
+	TempDir string `yaml:"temp_dir,omitempty"`
 }
 
 type Config struct {
@@ -210,6 +233,12 @@ func (c *Config) Validate() error {
 			if b.S3.Bucket == "" {
 				return fmt.Errorf("config: backend %q: s3.bucket is required", name)
 			}
+			if b.S3.PartSizeBytes != 0 && b.S3.PartSizeBytes < MinMultipartPartSize {
+				return fmt.Errorf("config: backend %q: s3.part_size_bytes must be at least %d (S3's minimum multipart part size)", name, MinMultipartPartSize)
+			}
+			if b.S3.UploadConcurrency < 0 {
+				return fmt.Errorf("config: backend %q: s3.upload_concurrency must not be negative", name)
+			}
 		default:
 			return fmt.Errorf("config: backend %q: unknown kind %q", name, b.Kind)
 		}
@@ -237,6 +266,15 @@ func (c *Config) Validate() error {
 	}
 	if c.Upload.DownloadTTL <= 0 {
 		return fmt.Errorf("config: upload.download_ttl must be positive")
+	}
+	if c.Upload.TempDir != "" {
+		info, err := os.Stat(c.Upload.TempDir)
+		if err != nil {
+			return fmt.Errorf("config: upload.temp_dir %q: %w", c.Upload.TempDir, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("config: upload.temp_dir %q is not a directory", c.Upload.TempDir)
+		}
 	}
 	return nil
 }

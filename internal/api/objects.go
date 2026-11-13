@@ -48,9 +48,24 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tmp, err := os.CreateTemp("", "obelix-upload-*")
+	// The whole body is spooled to disk before anything else happens, so
+	// refuse up front when it can't possibly fit rather than discovering
+	// that after the client has already streamed most of it (a 507 here
+	// costs nothing; one after several GB costs the client the full retry).
+	requestID := requestIDFromContext(ctx)
+	dir := spoolDir(s.upload.TempDir)
+	if avail, err := availableBytes(dir); err != nil {
+		s.logger.Warn("could not determine free space in upload temp dir", "dir", dir, "error", err, "request_id", requestID)
+	} else if avail >= 0 && r.ContentLength > avail {
+		s.logger.Error("insufficient temp space for streaming upload",
+			"dir", dir, "available_bytes", avail, "size", r.ContentLength, "request_id", requestID)
+		writeError(w, http.StatusInsufficientStorage, msgInsufficientTempSpace)
+		return
+	}
+
+	tmp, err := os.CreateTemp(dir, "obelix-upload-*")
 	if err != nil {
-		s.logger.Error("create temp file failed", "error", err, "request_id", requestIDFromContext(ctx))
+		s.logger.Error("create temp file failed", "dir", dir, "error", err, "request_id", requestID)
 		writeError(w, http.StatusInternalServerError, msgInternalError)
 		return
 	}
@@ -58,9 +73,26 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 	defer os.Remove(tmpPath)
 	defer tmp.Close()
 
+	start := time.Now()
 	hasher := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, hasher), r.Body)
+	spool := &errTrackingWriter{w: io.MultiWriter(tmp, hasher)}
+	n, err := io.Copy(spool, r.Body)
 	if err != nil {
+		if spool.err != nil {
+			// The write side failed: disk full or an I/O error on the spool
+			// volume. That's the server's fault, and worth distinguishing
+			// from a client that stopped sending - the latter is routine,
+			// the former needs an operator.
+			s.logger.Error("spooling upload to temp file failed",
+				"dir", dir, "error", spool.err, "size", r.ContentLength, "received", n,
+				"elapsed_ms", time.Since(start).Milliseconds(), "request_id", requestID)
+			if isDiskFull(spool.err) {
+				writeError(w, http.StatusInsufficientStorage, msgInsufficientTempSpace)
+			} else {
+				writeError(w, http.StatusInternalServerError, msgInternalError)
+			}
+			return
+		}
 		writeError(w, http.StatusBadRequest, "failed reading request body")
 		return
 	}
@@ -69,6 +101,7 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash := hex.EncodeToString(hasher.Sum(nil))
+	spoolElapsed := time.Since(start)
 
 	backendName := backend.Choose(n, s.placement)
 	be, err := s.backends.Get(backendName)
@@ -80,18 +113,25 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 
 	exists, err := be.Exists(ctx, hash)
 	if err != nil {
-		s.logger.Error("backend exists check failed", "error", err, "request_id", requestIDFromContext(ctx))
+		s.logger.Error("backend exists check failed", "backend", backendName, "hash", hash, "error", err, "request_id", requestID)
 		writeError(w, http.StatusInternalServerError, msgInternalError)
 		return
 	}
 	if !exists {
 		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-			s.logger.Error("seek temp file failed", "error", err, "request_id", requestIDFromContext(ctx))
+			s.logger.Error("seek temp file failed", "error", err, "request_id", requestID)
 			writeError(w, http.StatusInternalServerError, msgInternalError)
 			return
 		}
+		putStart := time.Now()
 		if err := be.Put(ctx, hash, tmp, n, r.Header.Get("Content-Type")); err != nil {
-			s.logger.Error("backend put failed", "error", err, "request_id", requestIDFromContext(ctx))
+			// The one line an operator needs when a client only sees
+			// "internal error": which backend, how big, how far in, and
+			// the SDK's own error text (part number, HTTP status, ...).
+			s.logger.Error("backend put failed",
+				"backend", backendName, "hash", hash, "size", n,
+				"spool_ms", spoolElapsed.Milliseconds(), "put_ms", time.Since(putStart).Milliseconds(),
+				"error", err, "request_id", requestID)
 			writeError(w, http.StatusInternalServerError, msgInternalError)
 			return
 		}
@@ -109,7 +149,7 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 				s.logger.Error("cleanup after registry put failure failed", "error", delErr, "request_id", requestIDFromContext(ctx))
 			}
 		}
-		s.logger.Error("registry put object failed", "error", err, "request_id", requestIDFromContext(ctx))
+		s.logger.Error("registry put object failed", "hash", hash, "size", n, "error", err, "request_id", requestID)
 		writeError(w, http.StatusInternalServerError, msgInternalError)
 		return
 	}

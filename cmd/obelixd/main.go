@@ -82,6 +82,12 @@ func serve(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("build backends: %w", err)
 	}
+	// Fail at startup, not on the first multi-GB upload, if the spool
+	// directory (a bind-mounted volume in deploy/docker-compose.yml) isn't
+	// writable by this process - config.Validate only checks it exists.
+	if err := api.ProbeTempDir(cfg.Upload.TempDir); err != nil {
+		return err
+	}
 
 	placement := buildPlacement(cfg.Placement)
 
@@ -163,6 +169,8 @@ func buildBackends(ctx context.Context, cfgs map[string]config.BackendConfig) (b
 				AccessKeyID:     accessKeyID,
 				SecretAccessKey: secretAccessKey,
 				UsePathStyle:    bc.S3.UsePathStyle,
+				PartSize:        bc.S3.PartSizeBytes,
+				Concurrency:     bc.S3.UploadConcurrency,
 			})
 			if err != nil {
 				return nil, fmt.Errorf("backend %q: %w", name, err)

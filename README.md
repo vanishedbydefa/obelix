@@ -80,7 +80,12 @@ the host entirely), see [`deploy/PRODUCTION.md`](deploy/PRODUCTION.md).
   streaming `PUT /v1/objects/{id}` endpoint has no size cap of its own, and
   the SDK's `uploadViaPresign` falls back to it automatically for anything
   bigger, so no upload is actually size-limited unless an operator opts a
-  namespace into one via `quotas.<namespace>.max_object_bytes`.
+  namespace into one via `quotas.<namespace>.max_object_bytes`. The
+  streaming endpoint spools each upload to `upload.temp_dir` while hashing
+  it (refusing up front with 507 if it won't fit there), then pushes it to
+  the backend in multipart chunks sized by the backend's
+  `part_size_bytes`/`upload_concurrency` - see `deploy/PRODUCTION.md`'s
+  "Storage on a separate disk" for why both matter on a small host.
 
 ## Repo layout
 

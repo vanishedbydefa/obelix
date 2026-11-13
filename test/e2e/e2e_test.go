@@ -95,6 +95,10 @@ func runMain(m *testing.M) (int, error) {
 		// TestStreamingUpload_Multipart can force a genuine multipart PUT
 		// with a small payload instead of needing a multi-hundred-MiB one.
 		PartSize: 5 * 1024 * 1024,
+		// Same non-default value deploy/config.rustfs.yaml ships with, so
+		// the multipart test also covers a bounded number of parts in
+		// flight rather than only the SDK's default.
+		Concurrency: 2,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("build s3 backend: %w", err)
@@ -103,10 +107,23 @@ func runMain(m *testing.M) (int, error) {
 	backends := backend.Set{"rustfs": s3Backend}
 	placement := backend.PlacementConfig{Default: "rustfs"}
 
+	spoolDir, err := os.MkdirTemp("", "obelix-e2e-spool-")
+	if err != nil {
+		return 0, fmt.Errorf("create spool dir: %w", err)
+	}
+	defer os.RemoveAll(spoolDir)
+	if err := api.ProbeTempDir(spoolDir); err != nil {
+		return 0, err
+	}
+
 	uploadCfg := config.UploadConfig{
 		PresignTTL:       config.Duration(time.Minute),
 		DownloadTTL:      config.Duration(time.Minute),
 		MaxDirectPutSize: 100 * 1024 * 1024,
+		// An explicit spool dir, as a real deployment configures, rather
+		// than the OS default - so the streaming tests exercise the
+		// configured-path branch against a real backend.
+		TempDir: spoolDir,
 	}
 	rateCfg := config.RateLimitConfig{RequestsPerSecond: 1000, Burst: 1000}
 

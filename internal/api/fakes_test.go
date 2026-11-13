@@ -194,6 +194,7 @@ var _ api.Registry = (*fakeRegistry)(nil)
 type fakeBackend struct {
 	mu   sync.Mutex
 	data map[string][]byte
+	puts int // how many times Put was called, successful or not
 
 	presignGetOK, presignPutOK bool
 	presignURL                 string
@@ -212,7 +213,16 @@ func newFakeBackend() *fakeBackend {
 	return &fakeBackend{data: map[string][]byte{}, presignGetOK: true, presignPutOK: true, presignURL: "https://backend.example/presigned"}
 }
 
+func (f *fakeBackend) putCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.puts
+}
+
 func (f *fakeBackend) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) error {
+	f.mu.Lock()
+	f.puts++
+	f.mu.Unlock()
 	if f.errPut != nil {
 		return f.errPut
 	}

@@ -306,3 +306,64 @@ func writeFile(t *testing.T, content string) string {
 	}
 	return path
 }
+
+func TestValidate_UploadTempDir(t *testing.T) {
+	t.Run("existing directory passes", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Upload.TempDir = t.TempDir()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected an existing directory to pass, got: %v", err)
+		}
+	})
+	t.Run("missing directory fails", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Upload.TempDir = filepath.Join(t.TempDir(), "missing")
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected an error for a missing upload.temp_dir")
+		}
+	})
+	t.Run("file instead of directory fails", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Upload.TempDir = writeFile(t, "not a dir")
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected an error when upload.temp_dir is a file")
+		}
+	})
+}
+
+func TestValidate_S3MultipartTuning(t *testing.T) {
+	backendName := func(c *config.Config) string {
+		for name := range c.Backends {
+			return name
+		}
+		return ""
+	}
+	t.Run("part size below S3 minimum fails", func(t *testing.T) {
+		cfg := validConfig()
+		b := cfg.Backends[backendName(cfg)]
+		b.S3.PartSizeBytes = config.MinMultipartPartSize - 1
+		cfg.Backends[backendName(cfg)] = b
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected an error for a part size below 5MiB")
+		}
+	})
+	t.Run("negative concurrency fails", func(t *testing.T) {
+		cfg := validConfig()
+		b := cfg.Backends[backendName(cfg)]
+		b.S3.UploadConcurrency = -1
+		cfg.Backends[backendName(cfg)] = b
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected an error for negative upload_concurrency")
+		}
+	})
+	t.Run("sane values pass", func(t *testing.T) {
+		cfg := validConfig()
+		b := cfg.Backends[backendName(cfg)]
+		b.S3.PartSizeBytes = 64 * 1024 * 1024
+		b.S3.UploadConcurrency = 2
+		cfg.Backends[backendName(cfg)] = b
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected 64MiB/2 to pass, got: %v", err)
+		}
+	})
+}

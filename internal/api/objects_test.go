@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -188,7 +190,12 @@ func TestHandlePutObject_RegistryError(t *testing.T) {
 }
 
 func TestHandlePutObject_CreateTempFileError(t *testing.T) {
-	t.Setenv("TMPDIR", "/nonexistent-dir-for-obelix-test")
+	// os.TempDir reads TMPDIR on Unix but TMP/TEMP on Windows - set all
+	// three so the OS-default spool dir is unusable on every platform.
+	missing := filepath.Join(t.TempDir(), "nonexistent-dir-for-obelix-test")
+	t.Setenv("TMPDIR", missing)
+	t.Setenv("TMP", missing)
+	t.Setenv("TEMP", missing)
 	reg := newFakeRegistry()
 	be := newFakeBackend()
 	h := newTestServer(reg, backend.Set{"b": be}, testServerOpts{})
@@ -336,5 +343,67 @@ func TestHandleDeleteObject_RegistryError(t *testing.T) {
 	rec := doRequest(h, http.MethodDelete, "/v1/objects/obj-1", "fileshare", nil)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500, got %d", rec.Code)
+	}
+}
+
+// TestHandlePutObject_SpoolsToConfiguredTempDir pins that upload.temp_dir
+// is honored (the spool file lands there, not in the OS default) and that
+// nothing is left behind afterwards - a leaked multi-GB spool file on a
+// dedicated volume would quietly fill it up.
+func TestHandlePutObject_SpoolsToConfiguredTempDir(t *testing.T) {
+	spool := t.TempDir()
+	upload := testUploadCfg()
+	upload.TempDir = spool
+	reg := newFakeRegistry()
+	be := newFakeBackend()
+	h := newTestServer(reg, backend.Set{"b": be}, testServerOpts{upload: upload})
+
+	rec := doRequest(h, http.MethodPut, "/v1/objects/obj-1", "fileshare", strings.NewReader("spooled bytes"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	entries, err := os.ReadDir(spool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected the spool file to be removed after the upload, found %d entries", len(entries))
+	}
+}
+
+func TestHandlePutObject_ConfiguredTempDirUnusable(t *testing.T) {
+	upload := testUploadCfg()
+	upload.TempDir = filepath.Join(t.TempDir(), "does-not-exist")
+	reg := newFakeRegistry()
+	be := newFakeBackend()
+	h := newTestServer(reg, backend.Set{"b": be}, testServerOpts{upload: upload})
+
+	rec := doRequest(h, http.MethodPut, "/v1/objects/obj-1", "fileshare", strings.NewReader("x"))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when upload.temp_dir is unusable, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestHandlePutObject_InsufficientTempSpace covers the up-front free-space
+// check: a declared Content-Length no disk could hold must be refused with
+// 507 before a single body byte is read, so the client doesn't stream
+// gigabytes only to be told the server had nowhere to put them.
+func TestHandlePutObject_InsufficientTempSpace(t *testing.T) {
+	reg := newFakeRegistry()
+	be := newFakeBackend()
+	h := newTestServer(reg, backend.Set{"b": be}, testServerOpts{})
+
+	body := errorReader{err: errors.New("body must not be read")}
+	req := httptestRequest(http.MethodPut, "/v1/objects/obj-1", "fileshare", body)
+	req.ContentLength = 1 << 62 // 4 EiB - exceeds any real volume
+	rec := recordRequest(h, req)
+	if rec.Code != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 for an upload larger than the spool volume, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "temporary storage") {
+		t.Fatalf("expected the 507 to name temp storage (not the namespace quota), got %s", rec.Body.String())
+	}
+	if be.putCalls() != 0 {
+		t.Fatal("backend must not be touched when the spool check fails")
 	}
 }

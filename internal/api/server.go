@@ -211,9 +211,13 @@ var errObjectTooLarge = errors.New("api: object exceeds this namespace's configu
 
 // Shared error message strings, so every handler reports these identically.
 const (
-	msgInternalError  = "internal error"
-	msgObjectNotFound = "object not found"
-	msgUploadNotFound = "upload not found"
+	msgInternalError = "internal error"
+	// msgInsufficientTempSpace is returned (507) when the streaming PUT's
+	// spool volume can't hold the upload - distinct from the quota 507 so a
+	// caller can tell "you're over your cap" from "the server is full".
+	msgInsufficientTempSpace = "insufficient temporary storage on the server for an upload of this size"
+	msgObjectNotFound        = "object not found"
+	msgUploadNotFound        = "upload not found"
 )
 
 type errorResponse struct {
