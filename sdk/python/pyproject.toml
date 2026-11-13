@@ -1,6 +1,6 @@
 [project]
 name = "obelix-client"
-version = "0.1.4"
+version = "0.1.5"
 description = "Thin Python client for Obelix's /v1 API - mTLS, streaming and presigned uploads, download, delete (see design.md §1.1)."
 requires-python = ">=3.11"
 dependencies = [
@@ -19,3 +19,8 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["obelix_client*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

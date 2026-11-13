@@ -6,9 +6,19 @@ from __future__ import annotations
 class ObelixError(Exception):
     """Raised for any non-2xx response from obelixd itself (not from the
     backend/R2 on a presigned request/download, which raise plain httpx
-    errors)."""
+    errors), and for a connection to obelixd that failed outright (status
+    503) or timed out (504).
+
+    The server deliberately returns an opaque "internal error" body for its
+    own failures (design.md §12: never leak backend/registry details to a
+    caller), so the request ID is the only thing that ties a client-side
+    failure to the server's own log line. It is appended to the message,
+    not just stored on the exception, so it survives str(exc) in whatever
+    log or traceback the caller ends up with."""
 
     def __init__(self, message: str, status_code: int, request_id: str | None = None):
+        if request_id and "request_id=" not in message:
+            message = f"{message} (request_id={request_id})"
         super().__init__(message)
         self.status_code = status_code
         self.request_id = request_id

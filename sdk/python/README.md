@@ -124,16 +124,39 @@ except ObelixError as exc:
     print(exc.status_code, exc, exc.request_id)
 ```
 
+Every `ObelixError` message ends in `(request_id=...)` when obelixd sent
+one — the server deliberately answers its own failures with an opaque
+`internal error` body, so that ID is the only way to find the matching
+line (with the real cause) in obelixd's log. Grep for it there.
+
+A connection that fails outright (refused, reset, TLS error) is also an
+`ObelixError`, with status 503; a timeout is one with status 504 — a
+caller only ever has to catch one exception type for "talking to obelixd
+failed".
+
 `ObelixVerificationFailedError` / `ObelixVerificationTimeoutError` are
 raised by `upload_via_presign` specifically — see its docstring.
+
+### Upload retries
+
+The one place the SDK retries on its own is the upload of the object
+bytes themselves — `put_object`'s PUT through obelixd, and the PUT to the
+backend inside `upload_via_presign` — because that's the call where a
+failure costs the most to repeat by hand (minutes of transfer for a large
+video). A 500/502/503/504 or a transport failure gets `upload_retries`
+extra attempts (default 2, with 2s/4s/... backoff; pass `upload_retries=0`
+to turn it off). 4xx responses are never retried, and neither is a body
+given as an arbitrary async iterator, since it can only be read once —
+pass `bytes` or a `Path` to make an upload retryable.
 
 ## What this SDK does NOT do
 
 Same list as `sdk/typescript` — see that README for the full rationale
 behind each:
 
-- **Retries/backoff.** obelixd's uploads are content-addressed, so a
-  `put_object` call is always safe to retry yourself on failure.
+- **Retries/backoff for anything other than the upload PUTs above.**
+  obelixd's operations are idempotent, so any call is safe to retry
+  yourself on failure.
 - **Namespace selection.** Comes only from your client certificate's CN,
   never a constructor parameter.
 - **Connection pool tuning / HTTP/2 / custom proxies.** Uses `httpx`'s
@@ -141,6 +164,17 @@ behind each:
   `httpx.AsyncClient` and adapt `client.py` if you need more control.
 
 ## Testing this SDK itself
+
+`tests/` holds unit tests that run against an `httpx.MockTransport` — no
+obelixd, no certificates — covering the failure-path behavior above
+(request IDs in messages, upload retries, transport errors, the
+presign-to-streaming fallback):
+
+```sh
+cd sdk/python
+pip install -e ".[dev]"
+python -m pytest
+```
 
 `examples/smoke_test.py` is a manual end-to-end check against a running dev
 stack (`../../deploy/docker-compose.yml`), not part of any build. It

@@ -36,11 +36,33 @@ _DEFAULT_POLL_INTERVAL = 0.25
 _DEFAULT_POLL_TIMEOUT = 30.0
 _UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB, for streaming file uploads
 
+# Upload retries: how many extra attempts a failed PUT of the object bytes
+# gets (put_object, and upload_via_presign's PUT to the backend) before the
+# error propagates. Only statuses that signal a server-side or transport
+# hiccup qualify — 500 included, since obelixd answers "internal error" for
+# a backend write that failed (e.g. the store behind it restarting), which
+# a second attempt minutes later routinely survives. A 4xx is the caller's
+# problem and never retried. Only a re-readable body (bytes / Path) can be
+# retried at all; an arbitrary async iterator is consumed on the first try.
+_DEFAULT_UPLOAD_RETRIES = 2
+_RETRYABLE_STATUSES = frozenset({500, 502, 503, 504})
+_RETRY_BACKOFF_SECONDS = 2.0
+_RETRY_BACKOFF_MAX_SECONDS = 30.0
+
 UploadData = bytes | Path | AsyncIterator[bytes]
 
 
 def _encode_object_id(object_id: str) -> str:
     return quote(object_id, safe="")
+
+
+def _is_rereadable(data: UploadData) -> bool:
+    return isinstance(data, (bytes, Path))
+
+
+def _backoff_seconds(attempt: int) -> float:
+    """Delay before retry number `attempt` (1-based): 2s, 4s, 8s, ... capped."""
+    return min(_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)), _RETRY_BACKOFF_MAX_SECONDS)
 
 
 class ObelixClient:
@@ -57,10 +79,25 @@ class ObelixClient:
         ca_file: str,
         request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
         backend_timeout: float | None = None,
+        upload_retries: int = _DEFAULT_UPLOAD_RETRIES,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
+        """upload_retries: extra attempts for a failed upload of the object
+        bytes (see _DEFAULT_UPLOAD_RETRIES); 0 disables retrying.
+
+        transport: test hook only — an httpx transport (e.g. MockTransport)
+        used for both internal clients in place of real mTLS connections;
+        the cert/key/CA files are not read when it's given."""
         self._base_url = base_url.rstrip("/")
         self._request_timeout = request_timeout
         self._backend_timeout = backend_timeout
+        self._upload_retries = max(0, int(upload_retries))
+
+        if transport is not None:
+            self._client = httpx.AsyncClient(base_url=self._base_url, timeout=request_timeout, transport=transport)
+            self._backend_client = httpx.AsyncClient(timeout=backend_timeout, transport=transport)
+            return
 
         # obelixd requires TLS 1.3 minimum (internal/auth.LoadServerTLSConfig).
         ssl_ctx = ssl.create_default_context(cafile=ca_file)
@@ -118,17 +155,33 @@ class ObelixClient:
         it finishes. Uses backend_timeout's budget instead, same as the
         presigned-upload path's big PUT to the backend, just over a
         different transport hop."""
-        headers = {"content-type": content_type} if content_type else {}
-        content, size = await self._prepare_body(data)
-        if size is not None:
-            headers["content-length"] = str(size)
+        attempts = 1 + (self._upload_retries if _is_rereadable(data) else 0)
+        for attempt in range(1, attempts + 1):
+            headers = {"content-type": content_type} if content_type else {}
+            content, size = await self._prepare_body(data)
+            if size is not None:
+                headers["content-length"] = str(size)
 
-        res = await self._request(
-            "PUT", f"/v1/objects/{_encode_object_id(object_id)}", headers=headers, content=content,
-            timeout=self._backend_timeout,
-        )
-        body = self._json(res)
-        return PutObjectResult(hash=body["hash"], size=body["size"], dedup=body["dedup"])
+            try:
+                res = await self._request(
+                    "PUT", f"/v1/objects/{_encode_object_id(object_id)}", headers=headers, content=content,
+                    timeout=self._backend_timeout,
+                )
+            except ObelixError as exc:
+                # Transport failure or timeout, already mapped to 503/504
+                # by _request — retryable like the same statuses from the
+                # server, since the handler is idempotent (content-
+                # addressed bytes, object_id ref is an upsert).
+                if attempt < attempts and exc.status_code in _RETRYABLE_STATUSES:
+                    await asyncio.sleep(_backoff_seconds(attempt))
+                    continue
+                raise
+            if attempt < attempts and res.status_code in _RETRYABLE_STATUSES:
+                await asyncio.sleep(_backoff_seconds(attempt))
+                continue
+            body = self._json(res)
+            return PutObjectResult(hash=body["hash"], size=body["size"], dedup=body["dedup"])
+        raise AssertionError("unreachable: put_object exhausted attempts without returning or raising")
 
     async def get_object_bytes(self, object_id: str) -> bytes:
         """Convenience wrapper for objects small enough to hold in memory at once."""
@@ -284,18 +337,35 @@ class ObelixClient:
         if content_type:
             put_headers["content-type"] = content_type
 
-        hasher = hashlib.sha256()
+        # The PUT to the backend gets the same retry budget as put_object:
+        # the presigned URL stays valid for the server's presign TTL, so a
+        # second attempt within it is just another PUT to the same staging
+        # key. The hash is recomputed per attempt — a half-sent first try
+        # must not contaminate it.
+        attempts = 1 + (self._upload_retries if _is_rereadable(data) else 0)
+        for attempt in range(1, attempts + 1):
+            hasher = hashlib.sha256()
 
-        async def _hashing_body() -> AsyncIterator[bytes]:
-            async for chunk in self._iter_body(data):
-                hasher.update(chunk)
-                yield chunk
+            async def _hashing_body() -> AsyncIterator[bytes]:
+                async for chunk in self._iter_body(data):
+                    hasher.update(chunk)
+                    yield chunk
 
-        put_res = await self._backend_client.put(
-            presigned.upload_url, headers=put_headers, content=_hashing_body(),
-        )
-        if put_res.is_error:
-            raise ObelixError(f"presigned PUT failed with status {put_res.status_code}", put_res.status_code)
+            try:
+                put_res = await self._backend_client.put(
+                    presigned.upload_url, headers=put_headers, content=_hashing_body(),
+                )
+            except httpx.TransportError as exc:
+                if attempt < attempts:
+                    await asyncio.sleep(_backoff_seconds(attempt))
+                    continue
+                raise ObelixError(f"presigned PUT to backend failed: {exc}", 503) from exc
+            if put_res.is_error:
+                if attempt < attempts and put_res.status_code in _RETRYABLE_STATUSES:
+                    await asyncio.sleep(_backoff_seconds(attempt))
+                    continue
+                raise ObelixError(f"presigned PUT failed with status {put_res.status_code}", put_res.status_code)
+            break
         hash_hex = hasher.hexdigest()
 
         loop = asyncio.get_event_loop()
@@ -398,6 +468,13 @@ class ObelixClient:
             )
         except httpx.TimeoutException as exc:
             raise ObelixError("obelix request timed out", 504) from exc
+        except httpx.TransportError as exc:
+            # Connection refused/reset, TLS handshake failure, protocol
+            # error mid-body, ... — obelixd never answered, so there's no
+            # status to report; 503 is the closest honest summary, and it
+            # keeps callers to one exception type for "talking to obelixd
+            # failed" instead of a mix of ObelixError and raw httpx errors.
+            raise ObelixError(f"obelix request failed: {exc.__class__.__name__}: {exc}", 503) from exc
 
     def _json(self, res: httpx.Response) -> dict[str, Any]:
         if res.is_error:
