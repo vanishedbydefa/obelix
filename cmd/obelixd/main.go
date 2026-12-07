@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -98,16 +99,23 @@ func serve(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		return fmt.Errorf("load TLS config: %w", err)
 	}
 
+	// No ReadTimeout/WriteTimeout on the API listener: a streaming PUT or
+	// streamed GET of a multi-GB object legitimately takes as long as it
+	// takes. IdleTimeout still reclaims keep-alive connections nobody uses.
 	apiSrv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           server.Router(),
 		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 	metricsSrv := &http.Server{
 		Addr:              cfg.MetricsAddr,
 		Handler:           server.MetricsRouter(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 
 	gcRunner := gc.NewRunner(reg, backends,
@@ -117,8 +125,15 @@ func serve(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		cfg.GC.Interval.AsDuration(), cfg.GC.StuckVerificationThreshold.AsDuration(),
 		cfg.GC.BatchSize, logger)
 
-	go gcRunner.Run(ctx)
-	go verifyRunner.Run(ctx)
+	// Own context, cancelled on any exit path (not just a signal), and
+	// waited for before the deferred reg.Close() - otherwise a sweep still
+	// running at shutdown uses a closed pool.
+	bgCtx, stopBackground := context.WithCancel(ctx)
+	var background sync.WaitGroup
+	background.Go(func() { gcRunner.Run(bgCtx) })
+	background.Go(func() { verifyRunner.Run(bgCtx) })
+	defer background.Wait()
+	defer stopBackground()
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -134,18 +149,21 @@ func serve(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		}
 	}()
 
+	var listenerErr error
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down")
-	case err := <-errCh:
-		logger.Error("listener failed", "error", err)
+	case listenerErr = <-errCh:
+		logger.Error("listener failed, shutting down", "error", listenerErr)
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	_ = apiSrv.Shutdown(shutdownCtx)
 	_ = metricsSrv.Shutdown(shutdownCtx)
-	return nil
+	// Non-nil on a listener failure, so the process exits non-zero instead
+	// of reporting a crash as a clean stop.
+	return listenerErr
 }
 
 func buildBackends(ctx context.Context, cfgs map[string]config.BackendConfig) (backend.Set, error) {

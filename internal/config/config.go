@@ -255,6 +255,10 @@ func (c *Config) Validate() error {
 	if c.GC.StuckVerificationThreshold <= 0 {
 		return fmt.Errorf("config: gc.stuck_verification_threshold must be positive")
 	}
+	if c.GC.BatchSize <= 0 {
+		// 0 would make every GC/verify sweep select nothing, silently.
+		return fmt.Errorf("config: gc.batch_size must be positive")
+	}
 	if c.RateLimit.RequestsPerSecond <= 0 {
 		return fmt.Errorf("config: rate_limit.requests_per_second must be positive")
 	}
@@ -266,6 +270,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Upload.DownloadTTL <= 0 {
 		return fmt.Errorf("config: upload.download_ttl must be positive")
+	}
+	if c.Upload.MaxDirectPutSize <= 0 {
+		return fmt.Errorf("config: upload.max_direct_put_size_bytes must be positive")
 	}
 	if c.Upload.TempDir != "" {
 		info, err := os.Stat(c.Upload.TempDir)

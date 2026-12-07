@@ -122,11 +122,13 @@ func validConfig() *config.Config {
 			Interval:                   config.Duration(time.Minute),
 			GracePeriod:                config.Duration(time.Hour),
 			StuckVerificationThreshold: config.Duration(time.Minute),
+			BatchSize:                  10,
 		},
 		RateLimit: config.RateLimitConfig{RequestsPerSecond: 10, Burst: 10},
 		Upload: config.UploadConfig{
-			PresignTTL:  config.Duration(time.Minute),
-			DownloadTTL: config.Duration(time.Minute),
+			PresignTTL:       config.Duration(time.Minute),
+			DownloadTTL:      config.Duration(time.Minute),
+			MaxDirectPutSize: 1024,
 		},
 	}
 }
@@ -216,6 +218,8 @@ func TestValidate_NonPositiveDurationsAndRates(t *testing.T) {
 		"rate_limit.burst":                func(c *config.Config) { c.RateLimit.Burst = 0 },
 		"upload.presign_ttl":              func(c *config.Config) { c.Upload.PresignTTL = 0 },
 		"upload.download_ttl":             func(c *config.Config) { c.Upload.DownloadTTL = 0 },
+		"gc.batch_size":                   func(c *config.Config) { c.GC.BatchSize = 0 },
+		"upload.max_direct_put_size":      func(c *config.Config) { c.Upload.MaxDirectPutSize = 0 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := validConfig()

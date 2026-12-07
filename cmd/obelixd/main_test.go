@@ -262,8 +262,8 @@ func TestServe_ListenerFailure(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := serve(ctx, cfg, testLogger()); err != nil {
-		t.Fatalf("serve should still shut down cleanly (returning nil) after a listener error, got %v", err)
+	if err := serve(ctx, cfg, testLogger()); err == nil {
+		t.Fatal("serve should report a listener failure as an error, so the process exits non-zero")
 	}
 }
 
