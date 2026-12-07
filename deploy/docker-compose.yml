@@ -80,7 +80,9 @@ services:
   # switch OBELIX_CONFIG_FILE to config.r2.yaml to use Cloudflare R2
   # instead - same backend.S3Config code path either way.
   rustfs:
-    image: rustfs/rustfs:latest
+    # Pinned: this holds every stored blob, so upgrade it deliberately
+    # (backup first), never as a side effect of `docker compose pull`.
+    image: rustfs/rustfs:1.0.7
     profiles: [local-storage]
     restart: unless-stopped
     environment:
