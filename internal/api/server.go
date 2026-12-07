@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -97,20 +98,50 @@ func requestIDFromContext(ctx context.Context) string {
 	return id
 }
 
+// maxRequestIDLen bounds a caller-supplied X-Request-Id, which is logged on
+// every line of the request and echoed back.
+const maxRequestIDLen = 128
+
 // withRequestID honors an incoming X-Request-Id (e.g. from an upstream
 // proxy or the calling service's own request tracing) so a request can be
-// correlated end-to-end across services, generating a fresh one otherwise.
+// correlated end-to-end across services, generating a fresh one otherwise -
+// also when the incoming one is too long or not plain printable ASCII.
 // It's always echoed back on the response.
 func withRequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Request-Id")
-		if id == "" {
+		if !validRequestID(id) {
 			id = uuid.NewString()
 		}
 		w.Header().Set("X-Request-Id", id)
 		ctx := context.WithValue(r.Context(), requestIDKey{}, id)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func validRequestID(id string) bool {
+	if id == "" || len(id) > maxRequestIDLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x21 || id[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// maxObjectIDLen bounds the caller-chosen object_id stored with every ref.
+const maxObjectIDLen = 1024
+
+// validObjectID rejects an object_id that's empty or unreasonably long,
+// writing the 400 itself.
+func validObjectID(w http.ResponseWriter, objectID string) bool {
+	if objectID == "" || len(objectID) > maxObjectIDLen {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("object_id must be 1 to %d bytes", maxObjectIDLen))
+		return false
+	}
+	return true
 }
 
 type statusWriter struct {

@@ -65,6 +65,24 @@ func TestRequestID_CustomHeaderIsEchoed(t *testing.T) {
 	}
 }
 
+func TestRequestID_InvalidHeaderIsReplaced(t *testing.T) {
+	h := newTestServer(newFakeRegistry(), backend.Set{"b": newFakeBackend()}, testServerOpts{})
+
+	for name, id := range map[string]string{
+		"too long":  strings.Repeat("a", 129),
+		"has space": "id with spaces",
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptestRequest(http.MethodGet, "/v1/uploads/"+uuid.NewString(), "fileshare", nil)
+			req.Header.Set("X-Request-Id", id)
+			rec := recordRequest(h, req)
+			if got := rec.Header().Get("X-Request-Id"); got == id || got == "" {
+				t.Fatalf("expected an invalid X-Request-Id to be replaced by a generated one, got %q", got)
+			}
+		})
+	}
+}
+
 func TestCheckQuota_UnderLimitSucceeds(t *testing.T) {
 	reg := newFakeRegistry()
 	reg.usage["fileshare"] = registry.NamespaceUsage{BytesUsed: 1, BlobCount: 1}
