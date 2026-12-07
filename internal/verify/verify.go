@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
 	"time"
@@ -69,6 +70,14 @@ func (r *Runner) verifyOne(ctx context.Context, b registry.ClaimedBlob) {
 	}
 
 	reader, err := be.Get(ctx, b.Location)
+	if errors.Is(err, backend.ErrNotFound) {
+		// Nothing left to verify will ever appear here - retrying would
+		// keep this blob (and every upload waiting on it) 'verifying'
+		// forever.
+		r.logger.Warn("verify: staged object is gone, failing upload", "hash", b.Hash, "location", b.Location)
+		r.fail(ctx, b, nil)
+		return
+	}
 	if err != nil {
 		// Transient read error, not proof the content is bad: leave it
 		// 'verifying' so it's retried once claimed_at ages past

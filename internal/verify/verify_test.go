@@ -228,6 +228,18 @@ func TestVerifyOne_BackendGetError_LeftForRetry(t *testing.T) {
 	}
 }
 
+func TestVerifyOne_StagedObjectGone_Fails(t *testing.T) {
+	reg := &fakeRegistry{}
+	be := newFakeBackend()
+	be.errGet = backend.ErrNotFound
+	r := NewRunner(reg, backend.Set{"b": be}, time.Hour, time.Hour, 10, discardLogger())
+	r.verifyOne(context.Background(), registry.ClaimedBlob{Hash: "h", Backend: "b", Location: "loc"})
+
+	if len(reg.failedHashes) != 1 || reg.failedHashes[0] != "h" {
+		t.Fatalf("a missing staged object can never verify and must fail, got failed=%v", reg.failedHashes)
+	}
+}
+
 func TestVerifyOne_ReadStagedBytesError_LeftForRetry(t *testing.T) {
 	reg := &fakeRegistry{}
 	be := newFakeBackend()
