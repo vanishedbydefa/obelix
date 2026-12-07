@@ -21,7 +21,7 @@
 #   BACKUP_S3_SECRET_ACCESS_KEY - required if BACKUP_S3_ENDPOINT is set
 #   BACKUP_S3_PREFIX            - key prefix in the bucket, default postgres-backups
 #
-# Requires: pg_dump, gzip, and (only for upload) the MinIO client `mc`.
+# Requires: pg_dump, gzip, and (only for upload) rclone.
 set -euo pipefail
 umask 077 # dumps hold the whole registry; keep them owner-only
 
@@ -50,8 +50,16 @@ if [ -n "${BACKUP_S3_ENDPOINT:-}" ]; then
   : "${BACKUP_S3_ACCESS_KEY_ID:?set BACKUP_S3_ACCESS_KEY_ID}"
   : "${BACKUP_S3_SECRET_ACCESS_KEY:?set BACKUP_S3_SECRET_ACCESS_KEY}"
   PREFIX="${BACKUP_S3_PREFIX:-postgres-backups}"
-  mc alias set obelix-backup-target "$BACKUP_S3_ENDPOINT" "$BACKUP_S3_ACCESS_KEY_ID" "$BACKUP_S3_SECRET_ACCESS_KEY" >/dev/null
-  mc cp "$DUMP_FILE" "obelix-backup-target/$BACKUP_S3_BUCKET/$PREFIX/$(basename "$DUMP_FILE")"
+  # Remote defined purely through env vars, so the credentials never hit a
+  # config file. no_check_bucket: a bucket-scoped key (e.g. an R2 token)
+  # may not be allowed to create or probe buckets, only to write objects.
+  export RCLONE_CONFIG_BACKUPTARGET_TYPE=s3
+  export RCLONE_CONFIG_BACKUPTARGET_PROVIDER=Other
+  export RCLONE_CONFIG_BACKUPTARGET_ENDPOINT="$BACKUP_S3_ENDPOINT"
+  export RCLONE_CONFIG_BACKUPTARGET_ACCESS_KEY_ID="$BACKUP_S3_ACCESS_KEY_ID"
+  export RCLONE_CONFIG_BACKUPTARGET_SECRET_ACCESS_KEY="$BACKUP_S3_SECRET_ACCESS_KEY"
+  export RCLONE_CONFIG_BACKUPTARGET_NO_CHECK_BUCKET=true
+  rclone --config "" copyto "$DUMP_FILE" "backuptarget:$BACKUP_S3_BUCKET/$PREFIX/$(basename "$DUMP_FILE")"
   echo "uploaded to $BACKUP_S3_BUCKET/$PREFIX/$(basename "$DUMP_FILE")"
 else
   echo "BACKUP_S3_ENDPOINT not set - dump stays local only, in the obelix-postgres-backups volume." >&2
