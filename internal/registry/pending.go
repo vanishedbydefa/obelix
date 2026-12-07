@@ -33,16 +33,22 @@ func (s *Store) CreatePendingUpload(ctx context.Context, p NewPendingUpload) err
 	return err
 }
 
-func (s *Store) GetPendingUpload(ctx context.Context, uploadID uuid.UUID) (*PendingUpload, error) {
+const pendingUploadColumns = `upload_id, staging_key, backend, namespace, object_id, claimed_size, claimed_hash, status, expires_at`
+
+func scanPendingUpload(row pgx.Row) (*PendingUpload, error) {
 	pu := &PendingUpload{}
-	err := s.pool.QueryRow(ctx, `
-		select upload_id, staging_key, backend, namespace, object_id, claimed_size, claimed_hash, status, expires_at
-		from pending_uploads where upload_id=$1
-	`, uploadID).Scan(&pu.UploadID, &pu.StagingKey, &pu.Backend, &pu.Namespace, &pu.ObjectID, &pu.ClaimedSize, &pu.ClaimedHash, &pu.Status, &pu.ExpiresAt)
+	err := row.Scan(&pu.UploadID, &pu.StagingKey, &pu.Backend, &pu.Namespace, &pu.ObjectID, &pu.ClaimedSize, &pu.ClaimedHash, &pu.Status, &pu.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return pu, err
+	if err != nil {
+		return nil, err
+	}
+	return pu, nil
+}
+
+func (s *Store) GetPendingUpload(ctx context.Context, uploadID uuid.UUID) (*PendingUpload, error) {
+	return scanPendingUpload(s.pool.QueryRow(ctx, `select `+pendingUploadColumns+` from pending_uploads where upload_id=$1`, uploadID))
 }
 
 // FinalizeUpload transitions a pending upload from 'staged' to 'verifying',
@@ -55,6 +61,12 @@ func (s *Store) GetPendingUpload(ctx context.Context, uploadID uuid.UUID) (*Pend
 // this upload at 'verifying' would strand it forever. The returned
 // StagingCleanup (non-nil only in that branch) is this upload's now-
 // redundant staging object; the caller must delete it from the backend.
+//
+// Returns ErrExpired for an upload past its expires_at (GC's staging sweep
+// may already be deleting its staging object), and ErrSizeMismatch when
+// claimedHash is already known with a different size - the claim is then
+// provably false, and accepting it would charge the namespace's quota the
+// wrong size for a ref to someone else's content.
 func (s *Store) FinalizeUpload(ctx context.Context, uploadID uuid.UUID, claimedHash string) (*PendingUpload, *StagingCleanup, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -62,12 +74,8 @@ func (s *Store) FinalizeUpload(ctx context.Context, uploadID uuid.UUID, claimedH
 	}
 	defer tx.Rollback(ctx)
 
-	pu := &PendingUpload{}
-	err = tx.QueryRow(ctx, `
-		select upload_id, staging_key, backend, namespace, object_id, claimed_size, claimed_hash, status, expires_at
-		from pending_uploads where upload_id=$1 for update
-	`, uploadID).Scan(&pu.UploadID, &pu.StagingKey, &pu.Backend, &pu.Namespace, &pu.ObjectID, &pu.ClaimedSize, &pu.ClaimedHash, &pu.Status, &pu.ExpiresAt)
-	if errors.Is(err, pgx.ErrNoRows) {
+	pu, err := scanPendingUpload(tx.QueryRow(ctx, `select `+pendingUploadColumns+` from pending_uploads where upload_id=$1 for update`, uploadID))
+	if errors.Is(err, ErrNotFound) {
 		return nil, nil, ErrNotFound
 	}
 	if err != nil {
@@ -75,6 +83,13 @@ func (s *Store) FinalizeUpload(ctx context.Context, uploadID uuid.UUID, claimedH
 	}
 	if pu.Status != "staged" {
 		return nil, nil, fmt.Errorf("%w: upload is %s, not staged", ErrInvalidState, pu.Status)
+	}
+	var expired bool
+	if err := tx.QueryRow(ctx, `select $1::timestamptz < now()`, pu.ExpiresAt).Scan(&expired); err != nil {
+		return nil, nil, fmt.Errorf("check expiry: %w", err)
+	}
+	if expired {
+		return nil, nil, ErrExpired
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -86,8 +101,12 @@ func (s *Store) FinalizeUpload(ctx context.Context, uploadID uuid.UUID, claimedH
 	}
 
 	var blobStatus string
-	if err := tx.QueryRow(ctx, `select status from blobs where hash=$1`, claimedHash).Scan(&blobStatus); err != nil {
+	var blobSize int64
+	if err := tx.QueryRow(ctx, `select status, size from blobs where hash=$1`, claimedHash).Scan(&blobStatus, &blobSize); err != nil {
 		return nil, nil, fmt.Errorf("check blob status: %w", err)
+	}
+	if blobSize != pu.ClaimedSize {
+		return nil, nil, ErrSizeMismatch
 	}
 
 	if blobStatus == "verified" {
@@ -192,6 +211,29 @@ func (s *Store) CompleteVerification(ctx context.Context, hash, canonicalLocatio
 		return nil, fmt.Errorf("mark verified: %w", err)
 	}
 
+	cleanups, err := s.resolveWaiters(ctx, tx, hash, b.Size)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return cleanups, nil
+}
+
+// resolveWaiters settles every presigned upload still 'verifying' against
+// hash, which the caller has just made verified with the given size (and
+// whose row lock it holds): each gets its ref attached and is marked
+// 'verified'. A waiter whose claimed size differs can't have uploaded this
+// content and is marked 'failed' instead. Returns every waiter's now-
+// redundant staging object.
+//
+// Rows are marked terminal rather than deleted so a client polling
+// GET /v1/uploads/{id} sees a clean status instead of a 404 that's
+// ambiguous between "succeeded and was cleaned up" and "never existed". The
+// staging sweep reaps them later (see ListExpiredPendingUploads).
+func (s *Store) resolveWaiters(ctx context.Context, tx pgx.Tx, hash string, size int64) ([]StagingCleanup, error) {
 	rows, err := tx.Query(ctx, `
 		select upload_id, staging_key, backend, namespace, object_id, claimed_size
 		from pending_uploads where claimed_hash=$1 and status='verifying'
@@ -222,22 +264,17 @@ func (s *Store) CompleteVerification(ctx context.Context, hash, canonicalLocatio
 
 	cleanups := make([]StagingCleanup, 0, len(waiters))
 	for _, w := range waiters {
-		if err := s.attachRef(ctx, tx, w.namespace, w.objectID, hash, w.size); err != nil {
-			return nil, fmt.Errorf("attach ref for upload %s: %w", w.uploadID, err)
+		status := "failed"
+		if w.size == size {
+			if err := s.attachRef(ctx, tx, w.namespace, w.objectID, hash, w.size); err != nil {
+				return nil, fmt.Errorf("attach ref for upload %s: %w", w.uploadID, err)
+			}
+			status = "verified"
 		}
-		// Marked 'verified' rather than deleted so a client polling
-		// GET /v1/uploads/{id} sees a clean terminal status instead of a
-		// 404 that's ambiguous between "succeeded and was cleaned up" and
-		// "never existed". The staging sweep reaps it later (see
-		// ListExpiredPendingUploads).
-		if _, err := tx.Exec(ctx, `update pending_uploads set status='verified', resolved_at=now() where upload_id=$1`, w.uploadID); err != nil {
-			return nil, fmt.Errorf("mark pending upload %s verified: %w", w.uploadID, err)
+		if _, err := tx.Exec(ctx, `update pending_uploads set status=$1, resolved_at=now() where upload_id=$2`, status, w.uploadID); err != nil {
+			return nil, fmt.Errorf("mark pending upload %s %s: %w", w.uploadID, status, err)
 		}
 		cleanups = append(cleanups, StagingCleanup{Backend: w.backend, StagingKey: w.stagingKey})
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
 	}
 	return cleanups, nil
 }
@@ -309,7 +346,7 @@ func (s *Store) FailVerification(ctx context.Context, hash string) ([]StagingCle
 func (s *Store) ListExpiredPendingUploads(ctx context.Context, terminalRetention time.Duration, limit int) ([]PendingUpload, error) {
 	resolvedCutoff := time.Now().Add(-terminalRetention)
 	rows, err := s.pool.Query(ctx, `
-		select upload_id, staging_key, backend, namespace, object_id, claimed_size, claimed_hash, status, expires_at
+		select `+pendingUploadColumns+`
 		from pending_uploads
 		where (status = 'staged' and expires_at < now())
 		   or (status in ('failed', 'verified') and resolved_at < $1)
@@ -322,11 +359,11 @@ func (s *Store) ListExpiredPendingUploads(ctx context.Context, terminalRetention
 
 	var out []PendingUpload
 	for rows.Next() {
-		var pu PendingUpload
-		if err := rows.Scan(&pu.UploadID, &pu.StagingKey, &pu.Backend, &pu.Namespace, &pu.ObjectID, &pu.ClaimedSize, &pu.ClaimedHash, &pu.Status, &pu.ExpiresAt); err != nil {
+		pu, err := scanPendingUpload(rows)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, pu)
+		out = append(out, *pu)
 	}
 	return out, rows.Err()
 }

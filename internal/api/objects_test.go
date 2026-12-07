@@ -1,6 +1,8 @@
 package api_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -48,6 +50,56 @@ func TestHandlePutObject_Success(t *testing.T) {
 	}
 	if out.Size != int64(len("hello world")) {
 		t.Fatalf("expected size %d, got %d", len("hello world"), out.Size)
+	}
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// A registry failure after the backend write must not delete the backend
+// object: a concurrent upload of the same content may already point at it.
+func TestHandlePutObject_RegistryErrorLeavesBackendObject(t *testing.T) {
+	reg := newFakeRegistry()
+	reg.errPutObject = errFake
+	be := newFakeBackend()
+	h := newTestServer(reg, backend.Set{"b": be}, testServerOpts{})
+
+	rec := doRequest(h, http.MethodPut, "/v1/objects/obj-1", "fileshare", strings.NewReader("x"))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d", rec.Code)
+	}
+	if _, ok := be.data[sha256Hex("x")]; !ok {
+		t.Fatal("backend object must be left in place after a registry failure")
+	}
+}
+
+// The bytes existed when checked, but GC deleted them before the registry
+// row was committed: the handler must notice and upload them again.
+func TestHandlePutObject_ReuploadsBytesDeletedByConcurrentGC(t *testing.T) {
+	reg := newFakeRegistry()
+	be := newFakeBackend()
+	hash := sha256Hex("hello")
+	be.data[hash] = []byte("hello")
+	reg.onPutObject = func() { _ = be.Delete(t.Context(), hash) }
+	h := newTestServer(reg, backend.Set{"b": be}, testServerOpts{})
+
+	rec := doRequest(h, http.MethodPut, "/v1/objects/obj-1", "fileshare", strings.NewReader("hello"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := string(be.data[hash]); got != "hello" {
+		t.Fatalf("expected the bytes to be uploaded again, backend has %q", got)
+	}
+}
+
+func TestHandlePutObject_ObjectIDTooLong(t *testing.T) {
+	h := newTestServer(newFakeRegistry(), backend.Set{"b": newFakeBackend()}, testServerOpts{})
+
+	rec := doRequest(h, http.MethodPut, "/v1/objects/"+strings.Repeat("a", 1025), "fileshare", strings.NewReader("x"))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for an over-long object_id, got %d", rec.Code)
 	}
 }
 

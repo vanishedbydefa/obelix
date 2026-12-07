@@ -10,9 +10,19 @@ import (
 
 // PutObject records a verified blob and attaches namespace/object_id to it,
 // replacing any previous ref for that object_id. The caller must have
-// already computed hash itself (streaming upload path) - that's what makes
-// this safe to insert directly as status='verified' with no extra checks.
-// Returns dedup=true if a blob with this hash already existed.
+// already computed hash itself (streaming upload path) and stored the bytes
+// at backend/location - that's what makes this safe to insert directly as
+// status='verified' with no extra checks.
+//
+// A hash that a presigned upload has claimed but not yet proven ('pending'
+// or 'verifying') is taken over: the caller's bytes are proof, so the row
+// is promoted to verified at the caller's location and every presigned
+// upload waiting on it is resolved. Attaching a ref to the unproven row
+// instead would leave this object undownloadable until verification, and
+// stranded for good if the claim turned out false (FailVerification can't
+// delete a blob row that a ref points at).
+//
+// Returns dedup=true only if a verified blob with this hash already existed.
 func (s *Store) PutObject(ctx context.Context, namespace, objectID, hash string, size int64, backend, location string) (dedup bool, err error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -24,7 +34,10 @@ func (s *Store) PutObject(ctx context.Context, namespace, objectID, hash string,
 	err = tx.QueryRow(ctx, `
 		insert into blobs (hash, size, backend, location, status, verified_at)
 		values ($1, $2, $3, $4, 'verified', now())
-		on conflict (hash) do nothing
+		on conflict (hash) do update
+			set size = excluded.size, backend = excluded.backend, location = excluded.location,
+			    status = 'verified', verified_at = now(), claimed_at = null
+			where blobs.status <> 'verified'
 		returning hash
 	`, hash, size, backend, location).Scan(&insertedHash)
 	switch {
@@ -32,25 +45,28 @@ func (s *Store) PutObject(ctx context.Context, namespace, objectID, hash string,
 		dedup = true
 	case err != nil:
 		return false, fmt.Errorf("insert blob: %w", err)
-	default:
-		dedup = false
 	}
 
 	// Lock the blob row before touching refs (same lock GC uses, so the two
-	// can't interleave). dedup is returned even if a later step here fails,
-	// rather than reset to false: dedup=true already proves another,
-	// committed request owns this hash, and the caller relies on that to
-	// avoid deleting that request's backend bytes over its own failure.
+	// can't interleave).
 	if _, err := lockBlobForUpdate(ctx, tx, hash); err != nil {
-		return dedup, fmt.Errorf("lock blob: %w", err)
+		return false, fmt.Errorf("lock blob: %w", err)
+	}
+
+	if !dedup {
+		// Their staging objects are reaped by GC's staging sweep once the
+		// resolved rows age out (see ListExpiredPendingUploads).
+		if _, err := s.resolveWaiters(ctx, tx, hash, size); err != nil {
+			return false, err
+		}
 	}
 
 	if err := s.attachRef(ctx, tx, namespace, objectID, hash, size); err != nil {
-		return dedup, err
+		return false, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return dedup, err
+		return false, err
 	}
 	return dedup, nil
 }

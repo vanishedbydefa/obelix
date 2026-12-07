@@ -45,6 +45,10 @@ type fakeRegistry struct {
 	// a "verified" PendingUpload - simulates the already-verified-elsewhere
 	// dedup case (see registry.Store.FinalizeUpload).
 	finalizeUploadCleanup *registry.StagingCleanup
+
+	// onPutObject, if set, runs inside PutObject before it commits -
+	// simulates something (GC) acting concurrently with the request.
+	onPutObject func()
 }
 
 func newFakeRegistry() *fakeRegistry {
@@ -70,6 +74,9 @@ func (f *fakeRegistry) GetNamespaceUsage(ctx context.Context, namespace string) 
 func (f *fakeRegistry) PutObject(ctx context.Context, namespace, objectID, hash string, size int64, be, location string) (bool, error) {
 	if f.errPutObject != nil {
 		return false, f.errPutObject
+	}
+	if f.onPutObject != nil {
+		f.onPutObject()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

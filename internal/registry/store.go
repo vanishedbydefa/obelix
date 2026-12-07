@@ -18,6 +18,8 @@ import (
 var (
 	ErrNotFound     = errors.New("registry: not found")
 	ErrInvalidState = errors.New("registry: invalid state transition")
+	ErrExpired      = errors.New("registry: pending upload expired")
+	ErrSizeMismatch = errors.New("registry: claimed hash is already known with a different size")
 )
 
 type Blob struct {

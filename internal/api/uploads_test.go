@@ -3,6 +3,7 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -337,6 +338,38 @@ func TestHandleFinalizeUpload_RegistryError(t *testing.T) {
 	rec := doRequest(h, http.MethodPost, "/v1/uploads/"+uploadID+"/finalize", "fileshare", jsonBody(map[string]string{"hash": strings.Repeat("a", 64)}))
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500, got %d", rec.Code)
+	}
+}
+
+func TestHandleFinalizeUpload_RegistryStateErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		err            error
+		status         int
+		stagingRemoved bool
+	}{
+		{"concurrent finalize", fmt.Errorf("%w: upload is verifying", registry.ErrInvalidState), http.StatusConflict, false},
+		{"expired", registry.ErrExpired, http.StatusGone, false},
+		{"hash known with other size", registry.ErrSizeMismatch, http.StatusConflict, true},
+		{"row vanished", registry.ErrNotFound, http.StatusNotFound, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newFakeRegistry()
+			be := newFakeBackend()
+			h := newTestServer(reg, backend.Set{"b": be}, testServerOpts{})
+			uploadID, _ := presign(t, h, "obj-1", "fileshare", 5)
+			pu := reg.pending[uuid.MustParse(uploadID)]
+			be.data[pu.StagingKey] = []byte("hello")
+			reg.errFinalizeUpload = tc.err
+
+			rec := doRequest(h, http.MethodPost, "/v1/uploads/"+uploadID+"/finalize", "fileshare", jsonBody(map[string]string{"hash": strings.Repeat("a", 64)}))
+			if rec.Code != tc.status {
+				t.Fatalf("expected %d, got %d: %s", tc.status, rec.Code, rec.Body.String())
+			}
+			if _, stillThere := be.data[pu.StagingKey]; stillThere == tc.stagingRemoved {
+				t.Fatalf("staging object present=%v, expected removed=%v", stillThere, tc.stagingRemoved)
+			}
+		})
 	}
 }
 

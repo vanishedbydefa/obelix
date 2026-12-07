@@ -25,8 +25,7 @@ var hashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 const maxJSONBodyBytes = 4096
 
 type presignUploadRequest struct {
-	SizeBytes   int64  `json:"size_bytes"`
-	ContentType string `json:"content_type,omitempty"`
+	SizeBytes int64 `json:"size_bytes"`
 }
 
 type presignUploadResponse struct {
@@ -42,8 +41,7 @@ func (s *Server) handlePresignUpload(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	namespace, _ := auth.NamespaceFromContext(ctx)
 	objectID := r.PathValue("object_id")
-	if objectID == "" {
-		writeError(w, http.StatusBadRequest, "object_id is required")
+	if !validObjectID(w, objectID) {
 		return
 	}
 
@@ -175,7 +173,22 @@ func (s *Server) handleFinalizeUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, cleanup, err := s.reg.FinalizeUpload(ctx, uploadID, hash)
-	if err != nil {
+	switch {
+	case errors.Is(err, registry.ErrNotFound):
+		writeError(w, http.StatusNotFound, msgUploadNotFound)
+		return
+	case errors.Is(err, registry.ErrInvalidState):
+		// A concurrent finalize of the same upload won the row lock.
+		writeError(w, http.StatusConflict, "upload has already been finalized")
+		return
+	case errors.Is(err, registry.ErrExpired):
+		writeError(w, http.StatusGone, "upload expired before it was finalized; start a new one")
+		return
+	case errors.Is(err, registry.ErrSizeMismatch):
+		s.rejectStaged(ctx, be, pu.StagingKey, uploadID)
+		writeError(w, http.StatusConflict, "hash does not match the uploaded object's size")
+		return
+	case err != nil:
 		s.logger.Error("finalize upload failed", "error", err, "request_id", requestIDFromContext(ctx))
 		writeError(w, http.StatusInternalServerError, msgInternalError)
 		return
@@ -186,10 +199,8 @@ func (s *Server) handleFinalizeUpload(w http.ResponseWriter, r *http.Request) {
 		// this one resolved immediately, so its own staging object is now
 		// redundant. Best-effort: GC's staging sweep would eventually catch
 		// a leftover here too, but there's no reason to wait for it.
-		if cleanupBackend, err := s.backends.Get(cleanup.Backend); err == nil {
-			if err := cleanupBackend.Delete(ctx, cleanup.StagingKey); err != nil {
-				s.logger.Error("cleanup redundant staging object failed", "error", err, "request_id", requestIDFromContext(ctx))
-			}
+		if err := be.Delete(ctx, cleanup.StagingKey); err != nil {
+			s.logger.Error("cleanup redundant staging object failed", "error", err, "request_id", requestIDFromContext(ctx))
 		}
 		writeJSON(w, http.StatusOK, finalizeUploadResponse{Status: "verified", Hash: hash})
 		return
@@ -236,14 +247,21 @@ func (s *Server) checkStagedSize(ctx context.Context, w http.ResponseWriter, be 
 		return true
 	}
 
-	if err := be.Delete(ctx, pu.StagingKey); err != nil {
-		s.logger.Error("delete mismatched staged object failed", "error", err, "request_id", requestIDFromContext(ctx))
+	s.rejectStaged(ctx, be, pu.StagingKey, uploadID)
+	writeError(w, http.StatusConflict, "uploaded object size does not match the size declared at presign time")
+	return false
+}
+
+// rejectStaged discards a presigned upload that can never succeed: its
+// staging object and its pending row. Best-effort - a leftover is reaped by
+// GC's staging sweep.
+func (s *Server) rejectStaged(ctx context.Context, be backend.Backend, stagingKey string, uploadID uuid.UUID) {
+	if err := be.Delete(ctx, stagingKey); err != nil {
+		s.logger.Error("delete rejected staged object failed", "error", err, "request_id", requestIDFromContext(ctx))
 	}
 	if err := s.reg.DeletePendingUpload(ctx, uploadID); err != nil {
 		s.logger.Error("delete pending upload failed", "error", err, "request_id", requestIDFromContext(ctx))
 	}
-	writeError(w, http.StatusConflict, "uploaded object size does not match the size declared at presign time")
-	return false
 }
 
 type uploadStatusResponse struct {

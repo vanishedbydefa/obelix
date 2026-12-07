@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -30,8 +31,7 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	namespace, _ := auth.NamespaceFromContext(ctx)
 	objectID := r.PathValue("object_id")
-	if objectID == "" {
-		writeError(w, http.StatusBadRequest, "object_id is required")
+	if !validObjectID(w, objectID) {
 		return
 	}
 	if r.ContentLength < 0 {
@@ -106,7 +106,7 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 	backendName := backend.Choose(n, s.placement)
 	be, err := s.backends.Get(backendName)
 	if err != nil {
-		s.logger.Error("placement chose unknown backend", "backend", backendName, "error", err, "request_id", requestIDFromContext(ctx))
+		s.logger.Error("placement chose unknown backend", "backend", backendName, "error", err, "request_id", requestID)
 		writeError(w, http.StatusInternalServerError, msgInternalError)
 		return
 	}
@@ -117,45 +117,63 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, msgInternalError)
 		return
 	}
-	if !exists {
-		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-			s.logger.Error("seek temp file failed", "error", err, "request_id", requestID)
-			writeError(w, http.StatusInternalServerError, msgInternalError)
-			return
-		}
-		putStart := time.Now()
-		if err := be.Put(ctx, hash, tmp, n, r.Header.Get("Content-Type")); err != nil {
-			// The one line an operator needs when a client only sees
-			// "internal error": which backend, how big, how far in, and
-			// the SDK's own error text (part number, HTTP status, ...).
-			s.logger.Error("backend put failed",
-				"backend", backendName, "hash", hash, "size", n,
-				"spool_ms", spoolElapsed.Milliseconds(), "put_ms", time.Since(putStart).Milliseconds(),
-				"error", err, "request_id", requestID)
-			writeError(w, http.StatusInternalServerError, msgInternalError)
-			return
-		}
+	if !exists && !s.putSpooled(ctx, w, be, backendName, hash, tmp, n, r.Header.Get("Content-Type"), spoolElapsed) {
+		return
 	}
 
 	dedup, err := s.reg.PutObject(ctx, namespace, objectID, hash, n, backendName, hash)
 	if err != nil {
-		if !exists && !dedup {
-			// Backend write succeeded but the registry never learned about
-			// it. Safe to delete: !exists and !dedup together mean no other
-			// request has committed a row for this hash either - otherwise
-			// it would leak as an orphan GC can never discover (GC only
-			// considers rows that exist in the registry).
-			if delErr := be.Delete(ctx, hash); delErr != nil {
-				s.logger.Error("cleanup after registry put failure failed", "error", delErr, "request_id", requestIDFromContext(ctx))
-			}
-		}
-		s.logger.Error("registry put object failed", "hash", hash, "size", n, "error", err, "request_id", requestID)
+		// The backend bytes are deliberately left in place: a concurrent
+		// upload of the same content may have committed a blob row pointing
+		// at this very key in the meantime, and deleting it would destroy
+		// that object. A rare unreferenced leftover is the lesser harm.
+		s.logger.Error("registry put object failed; backend object left in place",
+			"backend", backendName, "hash", hash, "size", n, "error", err, "request_id", requestID)
 		writeError(w, http.StatusInternalServerError, msgInternalError)
 		return
 	}
 
+	if exists && !dedup {
+		// The bytes existed but no verified row did, so GC may have deleted
+		// them as an orphan between the Exists check and our commit. Our
+		// ref now protects the row from GC; make sure the bytes are there.
+		stillExists, err := be.Exists(ctx, hash)
+		if err != nil {
+			s.logger.Error("backend exists recheck failed", "backend", backendName, "hash", hash, "error", err, "request_id", requestID)
+			writeError(w, http.StatusInternalServerError, msgInternalError)
+			return
+		}
+		if !stillExists && !s.putSpooled(ctx, w, be, backendName, hash, tmp, n, r.Header.Get("Content-Type"), spoolElapsed) {
+			return
+		}
+	}
+
 	metrics.UploadBytesTotal.Add(float64(n))
 	writeJSON(w, http.StatusOK, putObjectResponse{Hash: hash, Size: n, Dedup: dedup})
+}
+
+// putSpooled pushes the spooled upload in tmp to the backend under hash,
+// writing the error response itself on failure.
+func (s *Server) putSpooled(ctx context.Context, w http.ResponseWriter, be backend.Backend, backendName, hash string, tmp *os.File, size int64, contentType string, spoolElapsed time.Duration) bool {
+	requestID := requestIDFromContext(ctx)
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		s.logger.Error("seek temp file failed", "error", err, "request_id", requestID)
+		writeError(w, http.StatusInternalServerError, msgInternalError)
+		return false
+	}
+	putStart := time.Now()
+	if err := be.Put(ctx, hash, tmp, size, contentType); err != nil {
+		// The one line an operator needs when a client only sees
+		// "internal error": which backend, how big, how far in, and the
+		// SDK's own error text (part number, HTTP status, ...).
+		s.logger.Error("backend put failed",
+			"backend", backendName, "hash", hash, "size", size,
+			"spool_ms", spoolElapsed.Milliseconds(), "put_ms", time.Since(putStart).Milliseconds(),
+			"error", err, "request_id", requestID)
+		writeError(w, http.StatusInternalServerError, msgInternalError)
+		return false
+	}
+	return true
 }
 
 // handleGetObject resolves (namespace, object_id) to a blob and redirects
@@ -241,7 +259,9 @@ func (s *Server) streamBackendObject(w http.ResponseWriter, r *http.Request, be 
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.WriteHeader(http.StatusOK)
-	io.Copy(w, rc)
+	if _, err := io.Copy(w, rc); err != nil {
+		s.logger.Warn("streaming backend object to client failed", "error", err, "request_id", requestIDFromContext(ctx))
+	}
 }
 
 // handleDeleteObject removes the caller's ref. The blob's bytes are left

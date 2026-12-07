@@ -841,3 +841,107 @@ func TestFinalizeUpload_CancelledContext(t *testing.T) {
 		t.Fatal("expected an error with an already-cancelled context")
 	}
 }
+
+func createPending(t *testing.T, ns string, size int64, expiresAt time.Time) uuid.UUID {
+	t.Helper()
+	up := uuid.New()
+	if err := store.CreatePendingUpload(context.Background(), registry.NewPendingUpload{
+		UploadID: up, Namespace: ns, ObjectID: "obj",
+		Backend: "local", StagingKey: "staging/" + up.String(),
+		ClaimedSize: size, ExpiresAt: expiresAt,
+	}); err != nil {
+		t.Fatalf("create pending upload: %v", err)
+	}
+	return up
+}
+
+// A streaming PUT of content whose hash a presigned upload has only claimed
+// must not hang its ref on the unproven row: the streamed bytes are proof,
+// so the blob becomes verified at once and the waiting upload resolves.
+// A later failed verification of the claim must then be a no-op rather
+// than trying to delete a row that refs point at.
+func TestPutObject_TakesOverUnverifiedClaim(t *testing.T) {
+	ctx := context.Background()
+	hash := randHex(t)
+	presignNS, streamNS := "test-"+uuid.NewString(), "test-"+uuid.NewString()
+
+	up := createPending(t, presignNS, 42, time.Now().Add(time.Hour))
+	if _, _, err := store.FinalizeUpload(ctx, up, hash); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+
+	dedup, err := store.PutObject(ctx, streamNS, "obj", hash, 42, "local", hash)
+	if err != nil {
+		t.Fatalf("put object: %v", err)
+	}
+	if dedup {
+		t.Fatal("taking over an unverified claim must not report dedup")
+	}
+
+	for _, ns := range []string{streamNS, presignNS} {
+		blob, err := store.ResolveRef(ctx, ns, "obj")
+		if err != nil {
+			t.Fatalf("resolve ref for %s: %v", ns, err)
+		}
+		if blob.Status != "verified" || blob.Location != hash {
+			t.Fatalf("namespace %s: expected verified blob at %s, got %+v", ns, hash, blob)
+		}
+	}
+	pu, err := store.GetPendingUpload(ctx, up)
+	if err != nil {
+		t.Fatalf("get pending upload: %v", err)
+	}
+	if pu.Status != "verified" {
+		t.Fatalf("expected the waiting upload to resolve to verified, got %s", pu.Status)
+	}
+
+	if _, err := store.FailVerification(ctx, hash); err != nil {
+		t.Fatalf("fail verification after takeover should be a no-op, got %v", err)
+	}
+}
+
+func TestPutObject_TakeoverFailsWaiterWithWrongSize(t *testing.T) {
+	ctx := context.Background()
+	hash := randHex(t)
+
+	up := createPending(t, "test-"+uuid.NewString(), 41, time.Now().Add(time.Hour))
+	if _, _, err := store.FinalizeUpload(ctx, up, hash); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+	if _, err := store.PutObject(ctx, "test-"+uuid.NewString(), "obj", hash, 42, "local", hash); err != nil {
+		t.Fatalf("put object: %v", err)
+	}
+	pu, err := store.GetPendingUpload(ctx, up)
+	if err != nil {
+		t.Fatalf("get pending upload: %v", err)
+	}
+	if pu.Status != "failed" {
+		t.Fatalf("a claim whose size differs from the real content must fail, got %s", pu.Status)
+	}
+}
+
+func TestFinalizeUpload_Expired(t *testing.T) {
+	up := createPending(t, "test-"+uuid.NewString(), 10, time.Now().Add(-time.Minute))
+	if _, _, err := store.FinalizeUpload(context.Background(), up, randHex(t)); !errors.Is(err, registry.ErrExpired) {
+		t.Fatalf("expected ErrExpired, got %v", err)
+	}
+}
+
+// Claiming a hash that's already stored with a different size is provably
+// false - it must not yield a ref, nor charge quota with the wrong size.
+func TestFinalizeUpload_KnownHashWithDifferentSize(t *testing.T) {
+	ctx := context.Background()
+	hash := randHex(t)
+	if _, err := store.PutObject(ctx, "test-"+uuid.NewString(), "obj", hash, 1000, "local", hash); err != nil {
+		t.Fatalf("put object: %v", err)
+	}
+
+	ns := "test-" + uuid.NewString()
+	up := createPending(t, ns, 1, time.Now().Add(time.Hour))
+	if _, _, err := store.FinalizeUpload(ctx, up, hash); !errors.Is(err, registry.ErrSizeMismatch) {
+		t.Fatalf("expected ErrSizeMismatch, got %v", err)
+	}
+	if _, err := store.ResolveRef(ctx, ns, "obj"); !errors.Is(err, registry.ErrNotFound) {
+		t.Fatalf("a rejected claim must not attach a ref, got %v", err)
+	}
+}
