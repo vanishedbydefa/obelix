@@ -4,7 +4,12 @@
 # step. Everything comes from Alpine's signed package repos, for whatever
 # architecture the image is built on (the Pi is aarch64) - no hand-pinned
 # binary download that can disappear upstream.
-FROM alpine:3.20
+#
+# 3.24, not newer: it is the last release that still ships
+# postgresql16-client. pg_dump must match the server's major version, since
+# a newer one writes settings (e.g. transaction_timeout) that a 16 server
+# rejects on restore. Bump this together with the postgres image's major.
+FROM alpine:3.24
 
 RUN apk add --no-cache postgresql16-client bash coreutils rclone && \
     addgroup -S obelix && adduser -S -G obelix obelix
