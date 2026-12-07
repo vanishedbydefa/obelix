@@ -23,6 +23,7 @@
 #
 # Requires: pg_dump, gzip, and (only for upload) the MinIO client `mc`.
 set -euo pipefail
+umask 077 # dumps hold the whole registry; keep them owner-only
 
 DSN="${OBELIX_POSTGRES_DSN:?set OBELIX_POSTGRES_DSN}"
 BACKUP_DIR="${BACKUP_DIR:-/backups}"
@@ -32,6 +33,9 @@ mkdir -p "$BACKUP_DIR"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 DUMP_FILE="$BACKUP_DIR/obelix-$STAMP.sql.gz"
 TMP_FILE="$DUMP_FILE.tmp"
+# A failed pg_dump would otherwise leave a partial .tmp behind on every
+# failed run, never matched by the retention prune below.
+trap 'rm -f "$TMP_FILE"' EXIT
 
 # --clean --if-exists makes the dump idempotent to restore (drops matching
 # objects first), which is what scripts/restore-postgres.sh relies on.

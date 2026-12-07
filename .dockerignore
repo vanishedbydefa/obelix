@@ -1,0 +1,18 @@
+# deploy/Dockerfile copies the whole repo into its build stage; keep keys,
+# certificates and env files out of the build context and its layer cache.
+.git
+certs
+pki-ca
+pki-out
+scripts/certs
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+*.key
+*.pem
+*.crt
+*.srl
+*.csr
+sdk/typescript/node_modules
+sdk/python/build
+sdk/python/dist
