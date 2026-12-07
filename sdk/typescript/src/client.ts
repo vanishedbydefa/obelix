@@ -29,6 +29,8 @@ export interface RequestOptions {
 
 export interface PutObjectOptions extends RequestOptions {
   contentType?: string;
+  /** Required when data is a stream - obelixd rejects a body without a Content-Length (411). Ignored for Buffer/Uint8Array (computed from its length). */
+  size?: number;
 }
 
 export interface UploadViaPresignOptions extends RequestOptions {
@@ -74,6 +76,9 @@ export class ObelixClient {
    * only ever tells you the truth about what it stored - no separate
    * verification step needed, unlike uploadViaPresign. Prefer this unless
    * the upload is too large or too frequent to route through obelixd itself.
+   *
+   * Not bound by requestTimeoutMs (sized for small metadata calls): this
+   * request carries the object bytes. Pass opts.signal to bound it.
    */
   async putObject(
     objectId: string,
@@ -86,6 +91,10 @@ export class ObelixClient {
     let body: Uint8Array | ReadableStream;
     let duplex: "half" | undefined;
     if (data instanceof Readable) {
+      if (opts.size === undefined) {
+        throw new ObelixError("opts.size is required when data is a stream", 400);
+      }
+      headers["content-length"] = String(opts.size);
       body = Readable.toWeb(data) as unknown as ReadableStream;
       duplex = "half";
     } else {
@@ -97,6 +106,7 @@ export class ObelixClient {
       `/v1/objects/${encodeObjectId(objectId)}`,
       { method: "PUT", headers, body, duplex },
       opts.signal,
+      false,
     );
     return this.json<PutObjectResult>(res);
   }
@@ -110,25 +120,12 @@ export class ObelixClient {
    * instead of buffered - see getObjectBuffer for the simple case.
    */
   async getObject(objectId: string, opts: RequestOptions = {}): Promise<Response> {
-    const res = await this.request(
-      `/v1/objects/${encodeObjectId(objectId)}`,
-      { method: "GET", redirect: "manual" },
-      opts.signal,
-    );
+    const { res, location } = await this.resolveDownload(objectId, opts.signal);
+    // No redirect target: the backend couldn't presign this request, so
+    // obelixd streamed the bytes itself and this response already has a
+    // real body - just hand it back as-is.
+    if (location === undefined) return res;
 
-    if (res.status === 404) throw new ObelixNotFoundError(requestId(res));
-    if (res.status !== 302) {
-      if (!res.ok) throw await this.toError(res);
-      // No redirect target: the backend couldn't presign this request, so
-      // obelixd streamed the bytes itself and this response already has a
-      // real body - just hand it back as-is.
-      return res;
-    }
-
-    const location = res.headers.get("location");
-    if (!location) {
-      throw new ObelixError("redirect response had no Location header", 502, requestId(res));
-    }
     const downloadRes = await fetch(location, opts.signal ? { signal: opts.signal } : {});
     if (!downloadRes.ok) {
       throw new ObelixError(`download from backend failed with status ${downloadRes.status}`, downloadRes.status);
@@ -151,25 +148,13 @@ export class ObelixClient {
    * getObjectBuffer instead if you need to support that case too.
    */
   async getObjectUrl(objectId: string, opts: RequestOptions = {}): Promise<string> {
-    const res = await this.request(
-      `/v1/objects/${encodeObjectId(objectId)}`,
-      { method: "GET", redirect: "manual" },
-      opts.signal,
-    );
-
-    if (res.status === 404) throw new ObelixNotFoundError(requestId(res));
-    if (res.status !== 302) {
-      if (!res.ok) throw await this.toError(res);
+    const { res, location } = await this.resolveDownload(objectId, opts.signal);
+    if (location === undefined) {
       throw new ObelixError(
         "object has no standalone URL (backend has no presigned URL configured for it)",
         502,
         requestId(res),
       );
-    }
-
-    const location = res.headers.get("location");
-    if (!location) {
-      throw new ObelixError("redirect response had no Location header", 502, requestId(res));
     }
     return location;
   }
@@ -248,7 +233,7 @@ export class ObelixClient {
       presigned = await this.presignUpload(objectId, size, opts.contentType, { signal: opts.signal });
     } catch (err) {
       if (err instanceof ObelixError && (err.status === 501 || err.status === 413)) {
-        const result = await this.putObject(objectId, data, { contentType: opts.contentType, signal: opts.signal });
+        const result = await this.putObject(objectId, data, { contentType: opts.contentType, signal: opts.signal, size });
         return { hash: result.hash };
       }
       throw err;
@@ -299,6 +284,31 @@ export class ObelixClient {
     }
   }
 
+  /**
+   * GETs the object without following obelixd's redirect. Returns the
+   * response plus the presigned backend URL it redirects to - undefined
+   * when obelixd answered with the bytes itself.
+   */
+  private async resolveDownload(
+    objectId: string,
+    signal?: AbortSignal,
+  ): Promise<{ res: Response; location?: string }> {
+    const res = await this.request(
+      `/v1/objects/${encodeObjectId(objectId)}`,
+      { method: "GET", redirect: "manual" },
+      signal,
+    );
+    if (res.status === 404) throw new ObelixNotFoundError(requestId(res));
+    if (!res.ok && res.status !== 302) throw await this.toError(res);
+    if (res.status !== 302) return { res };
+
+    const location = res.headers.get("location");
+    if (!location) {
+      throw new ObelixError("redirect response had no Location header", 502, requestId(res));
+    }
+    return { res, location };
+  }
+
   private async request(
     path: string,
     init: {
@@ -309,8 +319,9 @@ export class ObelixClient {
       duplex?: "half";
     },
     signal?: AbortSignal,
+    applyDefaultTimeout = true,
   ): Promise<Response> {
-    const controller = signal ? undefined : new AbortController();
+    const controller = signal || !applyDefaultTimeout ? undefined : new AbortController();
     const timer = controller
       ? setTimeout(() => controller.abort(new Error("obelix request timed out")), this.requestTimeoutMs)
       : undefined;
