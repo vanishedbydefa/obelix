@@ -142,6 +142,7 @@ class ObelixClient:
         object_id: str,
         data: UploadData,
         content_type: str | None = None,
+        size: int | None = None,
     ) -> PutObjectResult:
         """Streams data straight through obelixd, which hashes it in transit
         and only ever tells you the truth about what it stored — no separate
@@ -149,18 +150,23 @@ class ObelixClient:
         unless the upload is too large or too frequent to route through
         obelixd itself.
 
+        size is required when data is a stream: obelixd rejects a body
+        without a Content-Length (411), since it checks quota and free
+        spool space before accepting the bytes.
+
         Unlike the other _request callers, this PUT carries the actual
         object bytes over the mTLS client — request_timeout (sized for
         small metadata round-trips) would cut off a large body well before
         it finishes. Uses backend_timeout's budget instead, same as the
         presigned-upload path's big PUT to the backend, just over a
         different transport hop."""
+        if not _is_rereadable(data) and size is None:
+            raise ValueError("size is required when data is a stream")
         attempts = 1 + (self._upload_retries if _is_rereadable(data) else 0)
         for attempt in range(1, attempts + 1):
             headers = {"content-type": content_type} if content_type else {}
-            content, size = await self._prepare_body(data)
-            if size is not None:
-                headers["content-length"] = str(size)
+            content, known_size = await self._prepare_body(data)
+            headers["content-length"] = str(known_size if known_size is not None else size)
 
             try:
                 res = await self._request(
@@ -185,19 +191,9 @@ class ObelixClient:
 
     async def get_object_bytes(self, object_id: str) -> bytes:
         """Convenience wrapper for objects small enough to hold in memory at once."""
-        res = await self._request(
-            "GET", f"/v1/objects/{_encode_object_id(object_id)}", follow_redirects=False,
-        )
-        if res.status_code == 404:
-            raise ObelixNotFoundError(_request_id(res))
-        if res.status_code != 302:
-            if res.is_error:
-                raise self._to_error(res)
+        res, location = await self._resolve_download(object_id)
+        if location is None:
             return res.content
-
-        location = res.headers.get("location")
-        if not location:
-            raise ObelixError("redirect response had no Location header", 502, _request_id(res))
         download_res = await self._backend_client.get(location)
         if download_res.is_error:
             raise ObelixError(f"download from backend failed with status {download_res.status_code}", download_res.status_code)
@@ -205,21 +201,11 @@ class ObelixClient:
 
     async def get_object_stream(self, object_id: str) -> AsyncIterator[bytes]:
         """Streams the object instead of buffering — for large files (video)."""
-        res = await self._request(
-            "GET", f"/v1/objects/{_encode_object_id(object_id)}", follow_redirects=False,
-        )
-        if res.status_code == 404:
-            raise ObelixNotFoundError(_request_id(res))
-        if res.status_code != 302:
-            if res.is_error:
-                raise self._to_error(res)
+        res, location = await self._resolve_download(object_id)
+        if location is None:
             async for chunk in res.aiter_bytes():
                 yield chunk
             return
-
-        location = res.headers.get("location")
-        if not location:
-            raise ObelixError("redirect response had no Location header", 502, _request_id(res))
         async with self._backend_client.stream("GET", location) as download_res:
             if download_res.is_error:
                 raise ObelixError(f"download from backend failed with status {download_res.status_code}", download_res.status_code)
@@ -232,21 +218,12 @@ class ObelixClient:
         ffmpeg/ffprobe). Throws if the backend has no standalone URL for this
         object (e.g. local-disk backend) — use get_object_bytes/stream
         instead if you need to support that case too."""
-        res = await self._request(
-            "GET", f"/v1/objects/{_encode_object_id(object_id)}", follow_redirects=False,
-        )
-        if res.status_code == 404:
-            raise ObelixNotFoundError(_request_id(res))
-        if res.status_code != 302:
-            if res.is_error:
-                raise self._to_error(res)
+        res, location = await self._resolve_download(object_id)
+        if location is None:
             raise ObelixError(
                 "object has no standalone URL (backend has no presigned URL configured for it)",
                 502, _request_id(res),
             )
-        location = res.headers.get("location")
-        if not location:
-            raise ObelixError("redirect response had no Location header", 502, _request_id(res))
         return location
 
     async def delete_object(self, object_id: str) -> None:
@@ -329,7 +306,7 @@ class ObelixClient:
             presigned = await self.presign_upload(object_id, resolved_size, content_type)
         except ObelixError as exc:
             if exc.status_code in (501, 413):
-                result = await self.put_object(object_id, data, content_type)
+                result = await self.put_object(object_id, data, content_type, size=resolved_size)
                 return {"hash": result.hash}
             raise
 
@@ -368,14 +345,20 @@ class ObelixClient:
             break
         hash_hex = hasher.hexdigest()
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         deadline = loop.time() + poll_timeout
 
+        finalize_retried = False
         while True:
             try:
                 await self.finalize_upload(presigned.upload_id, hash_hex)
                 break
             except ObelixError as exc:
+                # A retried finalize answered 409: the timed-out attempt
+                # did reach the server and finalized the upload. Polling
+                # below reports how that ended.
+                if finalize_retried and exc.status_code == 409:
+                    break
                 # Same rationale as the status-poll retry below: a busy
                 # server can be slow to even ACK the finalize call (it's
                 # the trigger for async verification, not a blocking wait
@@ -384,6 +367,7 @@ class ObelixClient:
                 # instead of aborting an otherwise-healthy upload.
                 if exc.status_code != 504:
                     raise
+                finalize_retried = True
                 if loop.time() >= deadline:
                     raise ObelixVerificationTimeoutError(presigned.upload_id) from exc
                 await asyncio.sleep(poll_interval)
@@ -415,6 +399,24 @@ class ObelixClient:
             await asyncio.sleep(poll_interval)
 
     # ── Internals ────────────────────────────────────────────────────────────
+
+    async def _resolve_download(self, object_id: str) -> tuple[httpx.Response, str | None]:
+        """GETs the object without following obelixd's redirect. Returns the
+        response plus the presigned backend URL it redirects to, or None as
+        the URL when obelixd answered with the bytes itself."""
+        res = await self._request(
+            "GET", f"/v1/objects/{_encode_object_id(object_id)}", follow_redirects=False,
+        )
+        if res.status_code == 404:
+            raise ObelixNotFoundError(_request_id(res))
+        if res.is_error:
+            raise self._to_error(res)
+        if res.status_code != 302:
+            return res, None
+        location = res.headers.get("location")
+        if not location:
+            raise ObelixError("redirect response had no Location header", 502, _request_id(res))
+        return res, location
 
     async def _iter_body(self, data: UploadData) -> AsyncIterator[bytes]:
         if isinstance(data, bytes):

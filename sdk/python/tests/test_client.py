@@ -139,8 +139,84 @@ async def test_put_object_does_not_retry_unreplayable_stream():
 
     client = make_client(handler, upload_retries=2)
     with pytest.raises(ObelixError):
-        await client.put_object("obj", chunks())
+        await client.put_object("obj", chunks(), size=5)
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_put_object_stream_sends_content_length():
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("content-length"))
+        request.read()
+        return ok_put()
+
+    async def chunks():
+        yield b"hel"
+        yield b"lo"
+
+    client = make_client(handler)
+    await client.put_object("obj", chunks(), size=5)
+    assert seen == ["5"]
+
+
+@pytest.mark.asyncio
+async def test_put_object_stream_without_size_is_rejected_locally():
+    async def chunks():
+        yield b"x"
+
+    client = make_client(lambda request: ok_put())
+    with pytest.raises(ValueError):
+        await client.put_object("obj", chunks())
+
+
+@pytest.mark.asyncio
+async def test_upload_via_presign_stream_fallback_passes_size():
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/presign-upload"):
+            return httpx.Response(501, json={"error": "cannot presign"})
+        seen.append(request.headers.get("content-length"))
+        request.read()
+        return ok_put()
+
+    async def chunks():
+        yield b"hello"
+
+    client = make_client(handler)
+    await client.upload_via_presign("obj", chunks(), size=5)
+    assert seen == ["5"]
+
+
+@pytest.mark.asyncio
+async def test_upload_via_presign_retried_finalize_409_continues_polling():
+    finalize_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal finalize_calls
+        path = request.url.path
+        if path.endswith("/presign-upload"):
+            return httpx.Response(200, json={
+                "upload_id": "11111111-1111-1111-1111-111111111111",
+                "upload_url": "https://backend.example/staging/x",
+                "expires_at": "2030-01-01T00:00:00Z",
+            })
+        if request.url.host == "backend.example":
+            request.read()
+            return httpx.Response(200)
+        if path.endswith("/finalize"):
+            finalize_calls += 1
+            if finalize_calls == 1:
+                raise httpx.ReadTimeout("server slow to answer")
+            return httpx.Response(409, json={"error": "upload has already been finalized"})
+        return httpx.Response(200, json={"status": "verified", "hash": "ab" * 32})
+
+    client = make_client(handler)
+    result = await client.upload_via_presign("obj", b"payload", poll_interval=0.0, poll_timeout=5.0)
+    assert finalize_calls == 2
+    assert "hash" in result
 
 
 @pytest.mark.asyncio
